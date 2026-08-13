@@ -105,15 +105,27 @@ describe('CLI entry point', () => {
     expect(messages.stderr).toEqual([]);
   });
 
+  it('forwards --auto-close to a plain inline launch', async () => {
+    const messages = output();
+    await expect(runTerminalWindowsCli([
+      'launch', '--auto-close', '--title', 'api', '--command', 'pnpm dev'
+    ], messages.sink)).resolves.toBe(0);
+
+    expect(api.launchTerminalWindows).toHaveBeenCalledWith(
+      [expect.objectContaining({ title: 'api' })],
+      { autoClose: true }
+    );
+  });
+
   it('uses managed launch when an inline label is present', async () => {
     const messages = output();
     await expect(runTerminalWindowsCli([
-      'launch', '--label', 'dev', '--title', 'api', '--command', 'pnpm dev'
+      'launch', '--auto-close', '--label', 'dev', '--title', 'api', '--command', 'pnpm dev'
     ], messages.sink)).resolves.toBe(0);
 
     expect(api.launchManagedTerminalWindows).toHaveBeenCalledWith(
       [expect.objectContaining({ title: 'api', command: 'pnpm dev' })],
-      expect.objectContaining({ label: 'dev', labelScope: { type: 'user' } })
+      expect.objectContaining({ label: 'dev', labelScope: { type: 'user' }, autoClose: true })
     );
     expect(api.launchTerminalWindows).not.toHaveBeenCalled();
   });
@@ -168,6 +180,28 @@ describe('CLI entry point', () => {
     expect(api.launchManagedTerminalWindows).toHaveBeenCalledWith(
       [expect.objectContaining({ title: 'api' })],
       expect.objectContaining({ label: 'dev' })
+    );
+  });
+
+  it('lets CLI auto-close flags override plain and managed config options', async () => {
+    const messages = output();
+    const plain = configFile({ autoClose: false });
+    const managed = configFile({ label: 'dev', autoClose: true });
+
+    await expect(runTerminalWindowsCli([
+      'launch', '--auto-close', '--config', plain
+    ], messages.sink)).resolves.toBe(0);
+    expect(api.launchTerminalWindows).toHaveBeenCalledWith(
+      [expect.objectContaining({ title: 'api' })],
+      expect.objectContaining({ autoClose: true })
+    );
+
+    await expect(runTerminalWindowsCli([
+      'launch', '--no-auto-close', '--config', managed
+    ], messages.sink)).resolves.toBe(0);
+    expect(api.launchManagedTerminalWindows).toHaveBeenCalledWith(
+      [expect.objectContaining({ title: 'api' })],
+      expect.objectContaining({ label: 'dev', autoClose: false })
     );
   });
 

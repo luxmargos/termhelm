@@ -19,6 +19,15 @@ describe('CLI argument parsing', () => {
       configPath: 'termhelm.json',
       detached: true
     });
+    expect(parseTerminalWindowsCliArgs([
+      'launch', '--no-auto-close', '--config', 'termhelm.json'
+    ])).toEqual({
+      mode: 'launch',
+      help: false,
+      version: false,
+      configPath: 'termhelm.json',
+      autoClose: false
+    });
   });
 
   it('parses kill config mode', () => {
@@ -56,6 +65,36 @@ describe('CLI argument parsing', () => {
         command: 'pnpm dev'
       }
     });
+  });
+
+  it('parses auto-close overrides for plain and managed inline launches', () => {
+    expect(parseTerminalWindowsCliArgs([
+      'launch', '--auto-close', '--title', 'api', '--command', 'pnpm dev'
+    ])).toMatchObject({ autoClose: true });
+
+    expect(parseTerminalWindowsCliArgs([
+      'launch', '--auto-close', '--label', 'dev', '--title', 'api', '--command', 'pnpm dev'
+    ])).toMatchObject({
+      autoClose: true,
+      managedOptions: { label: 'dev', autoClose: true }
+    });
+
+    expect(parseTerminalWindowsCliArgs([
+      'launch', '--no-auto-close', '--label', 'dev', '--title', 'api', '--command', 'pnpm dev'
+    ])).toMatchObject({
+      autoClose: false,
+      managedOptions: { label: 'dev', autoClose: false }
+    });
+  });
+
+  it('rejects conflicting or non-launch auto-close flags', () => {
+    expect(() => parseTerminalWindowsCliArgs([
+      'launch', '--auto-close', '--no-auto-close', '--title', 'api', '--command', 'pnpm dev'
+    ])).toThrow('either --auto-close or --no-auto-close');
+    expect(() => parseTerminalWindowsCliArgs(['kill', '--auto-close', '--label', 'dev']))
+      .toThrow('valid only for launch');
+    expect(() => parseTerminalWindowsCliArgs(['reset', '--no-auto-close', '--label', 'dev']))
+      .toThrow('valid only for launch');
   });
 
   it.each(['', ' ', '\t'])('rejects an explicitly blank inline cwd %j', (cwd) => {
@@ -240,8 +279,10 @@ describe('CLI argument parsing', () => {
     expect(parseTerminalWindowsCliArgs(['--help'])).toEqual({ help: true, version: false });
     expect(parseTerminalWindowsCliArgs(['-h'])).toEqual({ help: true, version: false });
     expect(parseTerminalWindowsCliArgs([])).toEqual({ help: true, version: false });
-    expect(helpText()).toContain('termhelm launch [--detach] [--label <label>]');
+    expect(helpText()).toContain('termhelm launch [--detach] [--auto-close|--no-auto-close] [--label <label>]');
     expect(helpText()).toContain('--detach');
+    expect(helpText()).toContain('--auto-close');
+    expect(helpText()).toContain('--no-auto-close');
     expect(helpText()).toContain('termhelm kill --label <label>');
     expect(helpText()).toContain('termhelm reset --label <label>');
     expect(helpText()).toContain('--force');
