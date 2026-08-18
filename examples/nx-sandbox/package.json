@@ -1,0 +1,9 @@
+{
+  "name": "termhelm-nx-sandbox",
+  "version": "0.0.0",
+  "private": true,
+  "packageManager": "pnpm@10.11.0",
+  "devDependencies": {
+    "nx": "23.1.1"
+  }
+}

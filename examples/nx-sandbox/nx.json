@@ -1,0 +1,11 @@
+{
+  "affected": {
+    "defaultBase": "main"
+  },
+  "targetDefaults": {
+    "dev": {
+      "cache": false
+    }
+  },
+  "analytics": false
+}

@@ -113,6 +113,11 @@ namespace TerminalWindows
         private const int JobObjectExtendedLimitInformation = 9;
         private const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
         private const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
+        private const int CONTROLLER_WATCH_TIMEOUT_MS = 15_000;
+        private const int STD_INPUT_HANDLE = -10;
+        private const int STD_OUTPUT_HANDLE = -11;
+        private const uint ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200;
+        private const uint ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004;
         private static readonly Regex UuidPattern = new Regex(
             "^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[1-8][0-9a-fA-F]{3}-[89aAbB][0-9a-fA-F]{3}-[0-9a-fA-F]{12}$",
             RegexOptions.CultureInvariant);
@@ -300,6 +305,17 @@ namespace TerminalWindows
         private static extern bool GenerateConsoleCtrlEvent(uint controlEvent, uint processGroupId);
 
         [DllImport("kernel32.dll", SetLastError = true)]
+        private static extern IntPtr GetStdHandle(int nStdHandle);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool GetConsoleMode(IntPtr handle, out uint mode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetConsoleMode(IntPtr handle, uint mode);
+
+        [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool PeekNamedPipe(
             IntPtr pipe,
@@ -379,7 +395,7 @@ namespace TerminalWindows
                         endpoint.Substring(prefix.Length),
                         PipeDirection.InOut,
                         PipeOptions.Asynchronous);
-                    pipe.Connect(5000);
+                    pipe.Connect(CONTROLLER_WATCH_TIMEOUT_MS);
                     UTF8Encoding encoding = new UTF8Encoding(false);
                     pipeReader = new StreamReader(pipe, encoding, false, 1024, true);
                     pipeWriter = new StreamWriter(pipe, encoding, 1024, true);
@@ -395,7 +411,7 @@ namespace TerminalWindows
                     pipeWriter.WriteLine(request);
 
                     Task<string> acknowledgementTask = pipeReader.ReadLineAsync();
-                    if (!acknowledgementTask.Wait(5000))
+                    if (!acknowledgementTask.Wait(CONTROLLER_WATCH_TIMEOUT_MS))
                     {
                         throw new TimeoutException(
                             "Timed out reading the managed controller watch acknowledgement.");
@@ -657,6 +673,65 @@ namespace TerminalWindows
                 Thread.Sleep(25);
             }
             throw new Win32Exception(lastError, "AttachConsole failed");
+        }
+
+        private static void EnableChildVirtualTerminal(uint childPid)
+        {
+            // Configure the child's freshly-allocated CREATE_NEW_CONSOLE
+            // console with virtual terminal input/output modes so that
+            // interactive CLI programs (readline, inquirer, @inquirer/prompts,
+            // nx, jest --watch, etc.) receive arrow keys as ANSI escape
+            // sequences and can render cursor movement with ANSI output.
+            //
+            // The child is still CREATE_SUSPENDED at this point, so its main
+            // thread has not started and there is no race with cmd.exe or
+            // with the user's command reading stdin. We detach from the
+            // controller's own console first, attach to the child's, set the
+            // modes, and detach again. ENABLE_PROCESSED_INPUT is intentionally
+            // preserved so Ctrl+C continues to be delivered as a CTRL_C_EVENT
+            // (which becomes SIGINT for the user's program), matching the
+            // pre-existing "Ctrl+C works" behavior.
+            if (!FreeConsole())
+            {
+                return;
+            }
+            if (!AttachConsole(childPid))
+            {
+                // Best-effort fallback: leave the controller with a usable
+                // console so the rest of the lifecycle still works. The
+                // child keeps its default console mode in this rare path.
+                AllocConsole();
+                return;
+            }
+            try
+            {
+                IntPtr inputHandle = GetStdHandle(STD_INPUT_HANDLE);
+                if (inputHandle != IntPtr.Zero && inputHandle != new IntPtr(-1))
+                {
+                    uint inputMode;
+                    if (GetConsoleMode(inputHandle, out inputMode))
+                    {
+                        SetConsoleMode(
+                            inputHandle,
+                            inputMode | ENABLE_VIRTUAL_TERMINAL_INPUT);
+                    }
+                }
+                IntPtr outputHandle = GetStdHandle(STD_OUTPUT_HANDLE);
+                if (outputHandle != IntPtr.Zero && outputHandle != new IntPtr(-1))
+                {
+                    uint outputMode;
+                    if (GetConsoleMode(outputHandle, out outputMode))
+                    {
+                        SetConsoleMode(
+                            outputHandle,
+                            outputMode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+                    }
+                }
+            }
+            finally
+            {
+                FreeConsole();
+            }
         }
 
         private static void TrySendCtrlBreak()
@@ -1088,20 +1163,29 @@ namespace TerminalWindows
                     ThrowLastError("AssignProcessToJobObject failed");
                 }
                 childAssigned = true;
+                // Capture the controller's console window before we detach
+                // to configure the child's console. ShowWindow is still
+                // applied later, after ResumeThread, to preserve the existing
+                // Windows 11 timing where the child's CREATE_NEW_CONSOLE
+                // window only becomes fully visible after the child main
+                // thread starts.
+                IntPtr ownConsole = GetConsoleWindow();
+                // Enable VT input/output on the child's console while it is
+                // still CREATE_SUSPENDED, so interactive CLIs in the target
+                // receive arrow keys as ANSI escape sequences (and can emit
+                // them) from the very first input event. See
+                // EnableChildVirtualTerminal for the rationale.
+                EnableChildVirtualTerminal(child.dwProcessId);
                 if (ResumeThread(childThread) == UInt32.MaxValue)
                 {
                     ThrowLastError("ResumeThread failed");
                 }
-                // Do NOT attach to the child's console here. Attaching and then
-                // detaching (FreeConsole) disrupts the child's console session
-                // and can cause the child process tree to exit prematurely.
                 // The console is only needed for a graceful Ctrl+Break during
                 // shutdown, so AttachManagedConsole is deferred to that path.
                 Close(ref childThread);
 
                 // Now that the child's visible console window exists, hide
                 // our own allocated console.
-                IntPtr ownConsole = GetConsoleWindow();
                 if (ownConsole != IntPtr.Zero)
                 {
                     ShowWindow(ownConsole, SW_HIDE);

@@ -1,0 +1,13 @@
+{
+  "name": "nx-project3",
+  "sourceRoot": "apps/nx-project3/src",
+  "targets": {
+    "dev": {
+      "executor": "nx:run-commands",
+      "options": {
+        "command": "node tools/continuous-dev.mjs nx-project3",
+        "cwd": "{workspaceRoot}"
+      }
+    }
+  }
+}

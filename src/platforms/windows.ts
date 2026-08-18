@@ -1,6 +1,9 @@
 import { spawn, spawnSync } from 'node:child_process';
 import {
+  closeSync,
   lstatSync,
+  openSync,
+  readFileSync,
   realpathSync,
   statSync,
   writeFileSync
@@ -56,10 +59,28 @@ export interface WindowsControllerBackendResolutionOptions {
 
 class WindowsTerminalControllerImpl extends MarkerTerminalProcessController implements WindowsTerminalController {
   readonly controllerPid: number;
+  private readonly diagnosticPath: string;
 
-  constructor(control: ReturnType<typeof createTerminalControlPaths>, controllerPid: number) {
+  constructor(
+    control: ReturnType<typeof createTerminalControlPaths>,
+    controllerPid: number,
+    diagnosticPath: string
+  ) {
     super(control);
     this.controllerPid = controllerPid;
+    this.diagnosticPath = diagnosticPath;
+  }
+
+  launchDiagnostic(): string | null {
+    try {
+      const diagnostic = readFileSync(this.diagnosticPath, 'utf8').trim();
+      if (diagnostic.length === 0) return null;
+      return diagnostic.length <= 16 * 1024
+        ? diagnostic
+        : 'Windows terminal controller diagnostic exceeded its size limit.';
+    } catch {
+      return null;
+    }
   }
 
   override terminalUiOutcome(_autoClose: boolean): TerminalUiCloseOutcome {
@@ -362,7 +383,14 @@ export function launchWindowsTerminalController(
     stateDirectory: controllerOptions.stateDirectory ?? options.shutdownStateDirectory,
     gracefulShutdownMs: controllerOptions.gracefulShutdownMs
   });
+  const diagnosticPath = join(control.directory, `${control.id}.launcher-diagnostic.log`);
+  let diagnosticFd: number | undefined;
   try {
+    revalidateWindowsControlDirectoryIdentity(
+      control,
+      'the terminal control directory before diagnostic creation'
+    );
+    diagnosticFd = openSync(diagnosticPath, 'a', 0o600);
     const commandFile = createWindowsCommandFile(target, options, control);
     const exitMessageFile = createWindowsExitMessageFile(target.exitMessage, control);
     const payloadPath = createWindowsControllerPayloadFile({
@@ -399,7 +427,7 @@ export function launchWindowsTerminalController(
         // Job Object below owns the child process tree for the controller's
         // lifetime; `unref()` decouples it from the Node event loop.
         detached: false,
-        stdio: 'ignore',
+        stdio: ['ignore', 'ignore', diagnosticFd],
         windowsHide: true,
         // Target variables are applied only after Add-Type succeeds and just
         // before the owned child is created.
@@ -413,7 +441,7 @@ export function launchWindowsTerminalController(
     if (controllerProcess.pid === undefined) {
       throw new Error('Windows PowerShell controller did not return a process ID.');
     }
-    controller = new WindowsTerminalControllerImpl(control, controllerProcess.pid);
+    controller = new WindowsTerminalControllerImpl(control, controllerProcess.pid, diagnosticPath);
     controllerProcess.unref();
     return controller;
   } catch (error) {
@@ -424,6 +452,10 @@ export function launchWindowsTerminalController(
     }
     abandonTerminalControl(control);
     throw error;
+  } finally {
+    if (diagnosticFd !== undefined) {
+      try { closeSync(diagnosticFd); } catch { }
+    }
   }
 }
 

@@ -522,7 +522,7 @@ through `PATH` for non-FHS systems.
 | `npx vitest run test/manager.test.ts` | ✅ | ✅ (some ACL tests skip on non-Win32) | ✅ |
 | `pnpm run demo:managed:smoke` (daemon health contract, no GUI) | ✅ | ✅ | ✅ |
 | `pnpm run demo:managed:fresh` (4 daemon terminal windows + health monitor) | ✅ Terminal.app tabs | ✅ `cmd.exe` console windows via Job Object controller | ✅ GUI terminal emulator windows |
-| `pnpm run demo:managed:fresh` (2nd run, replacement) | ✅ Authenticated replacement | ✅ 500 ms port-release delay + 30 s `replaceTimeoutMs` | ✅ |
+| `pnpm run demo:managed:fresh` (2nd run, replacement) | ✅ Authenticated replacement | ✅ 500 ms port-release delay + 60 s `replaceTimeoutMs` | ✅ |
 | `pnpm run demo:managed:kill` | ✅ `killed` | ✅ `killed` | ✅ `killed` |
 | `termhelm reset --label <label> [--force]` (stale session recovery) | ✅ | ✅ Windows `\\.\\pipe` probe + PID liveness | ✅ Unix socket probe + PID liveness |
 | `pnpm run verify:release` (full release gate) | ✅ `TERMHELM_MANUAL_MACOS=1` | ✅ PowerShell 5.1 + 7 | ✅ `TERMHELM_LINUX_GUI_TEST=1` + Xvfb |

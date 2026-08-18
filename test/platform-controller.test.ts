@@ -380,6 +380,9 @@ describe('platform identity safety', () => {
     const windowsSource = readFileSync('src/platforms/windows.ts', 'utf8');
     expect(controllerSource).toContain('CreateJobObject');
     expect(controllerSource).toContain('AssignProcessToJobObject');
+    expect(controllerSource).toContain('CONTROLLER_WATCH_TIMEOUT_MS = 15_000');
+    expect(controllerSource).toContain('pipe.Connect(CONTROLLER_WATCH_TIMEOUT_MS)');
+    expect(controllerSource).toContain('acknowledgementTask.Wait(CONTROLLER_WATCH_TIMEOUT_MS)');
     expect(controllerSource).toContain('JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE');
     expect(controllerSource).toContain('TerminateJobObject');
     expect(controllerSource).toContain('" /d /q /v:off /c "');
@@ -404,6 +407,8 @@ describe('platform identity safety', () => {
     expect(windowsSource).toContain('controller?.requestClose()');
     expect(windowsSource).toContain(`'  type "%TERMHELM_EXIT_MESSAGE_FILE%"'`);
     expect(windowsSource).toContain('createWindowsExitMessageFile(target.exitMessage, control)');
+    expect(windowsSource).toContain('launcher-diagnostic.log');
+    expect(windowsSource).toContain("stdio: ['ignore', 'ignore', diagnosticFd]");
     expect(windowsSource).not.toContain('windowsEchoEscape(target.exitMessage)');
   });
 
@@ -412,5 +417,31 @@ describe('platform identity safety', () => {
     expect(windowsBatchPath('C:\\100% real')).toBe('"C:\\100%% real"');
     expect(() => windowsEchoEscape('safe\r\nwhoami')).toThrow('line breaks');
     expect(() => windowsBatchPath('C:\\bad"path')).toThrow('quotes');
+  });
+
+  it('enables virtual terminal input/output on the child console before it starts reading', () => {
+    const controllerSource = readFileSync('native/windows/termhelm-controller.ps1', 'utf8');
+    expect(controllerSource).toContain('ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200');
+    expect(controllerSource).toContain('ENABLE_VIRTUAL_TERMINAL_PROCESSING = 0x0004');
+    expect(controllerSource).toContain('private static extern bool GetConsoleMode');
+    expect(controllerSource).toContain('private static extern bool SetConsoleMode');
+    expect(controllerSource).toContain('private static extern IntPtr GetStdHandle');
+    expect(controllerSource).toContain('EnableChildVirtualTerminal(child.dwProcessId)');
+    // ENABLE_PROCESSED_INPUT is preserved by OR-ing only the VT bits, so
+    // Ctrl+C keeps producing CTRL_C_EVENT / SIGINT for the user's program.
+    expect(controllerSource).toMatch(/SetConsoleMode\(\s*inputHandle,\s*inputMode \| ENABLE_VIRTUAL_TERMINAL_INPUT\s*\)/);
+    expect(controllerSource).toMatch(/SetConsoleMode\(\s*outputHandle,\s*outputMode \| ENABLE_VIRTUAL_TERMINAL_PROCESSING\s*\)/);
+    // The wiring must happen between AssignProcessToJobObject and
+    // ResumeThread inside Run() so cmd.exe starts with VT input/output
+    // already enabled. Scope to Run() because SelfTest() also uses the
+    // same Win32 calls in a different order.
+    const runIndex = controllerSource.indexOf('public static int Run(');
+    const runSource = controllerSource.slice(runIndex);
+    const assignIndex = runSource.indexOf('AssignProcessToJobObject(job, childProcess)');
+    const enableIndex = runSource.indexOf('EnableChildVirtualTerminal(child.dwProcessId)');
+    const resumeIndex = runSource.indexOf('ResumeThread(childThread)');
+    expect(assignIndex).toBeGreaterThan(0);
+    expect(enableIndex).toBeGreaterThan(assignIndex);
+    expect(resumeIndex).toBeGreaterThan(enableIndex);
   });
 });

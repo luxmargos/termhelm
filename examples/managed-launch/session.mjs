@@ -58,7 +58,10 @@ export function demoManagedOptions() {
     closeWaitTimeoutMs: 6_000,
     // Give the replacement enough time to stop the predecessor's process
     // tree and launch new controllers on Windows where cold PowerShell
-    // Add-Type compiles are slow.
-    replaceTimeoutMs: 30_000
+    // Add-Type compiles and repeated replacement handshakes can be slow.
+    // Keep this demo deadline separate from the per-controller watch
+    // acknowledgement timeout so a transient Windows startup delay does not
+    // roll back newly opened terminals.
+    replaceTimeoutMs: 60_000
   };
 }
