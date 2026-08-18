@@ -107,7 +107,9 @@ termhelm launch \
   --command "<LONG_RUNNING_COMMAND>"
 ```
 
-`--cwd` is optional and defaults to the current working directory.
+`--cwd` is optional and defaults to the current working directory. Add
+`--auto-close` to close terminal UI after its owned process tree stops, or
+`--no-auto-close` to preserve it explicitly.
 
 ### Managed launch
 
@@ -145,7 +147,9 @@ termhelm launch \
 The supervisor is hidden; only the requested target terminal windows are shown.
 `--detach` requires a managed label and is invalid for plain launch and `kill`.
 For a config launch, either use `termhelm launch --detach --config <path>` or set
-its top-level `detached` field.
+its top-level `detached` field. `--auto-close` and `--no-auto-close` are also
+valid for inline and config launches; when supplied with a config, they override
+`options.autoClose`.
 
 An npm sequence can therefore advance without abandoning singleton replacement:
 
@@ -256,6 +260,10 @@ whitespace.
 Shared launch defaults are:
 
 - `autoClose`: `false`
+
+The CLI exposes this option as `--auto-close` and `--no-auto-close`. Omitting
+both uses the default for inline launches and preserves `options.autoClose` for
+config launches.
 
 Managed defaults are:
 

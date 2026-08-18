@@ -80,8 +80,11 @@ async function executeTerminalWindowsCli(args: string[], output: CliOutput): Pro
     }
     const config = readTerminalWindowsConfig(request.configPath);
     const detached = request.detached === true || config.detached === true;
-    if (config.options?.label !== undefined) {
-      const options = validateManagedTerminalLaunchOptions(config.options);
+    const launchOptions = request.autoClose === undefined
+      ? config.options
+      : { ...config.options, autoClose: request.autoClose };
+    if (launchOptions?.label !== undefined) {
+      const options = validateManagedTerminalLaunchOptions(launchOptions);
       if (detached) {
         const result = await launchDetachedManagedTerminalWindows(config.targets, options);
         output.log(
@@ -92,7 +95,7 @@ async function executeTerminalWindowsCli(args: string[], output: CliOutput): Pro
       }
     } else {
       if (detached) throw new Error('--detach requires a managed config with options.label.');
-      launchTerminalWindows(config.targets, config.options ?? {});
+      launchTerminalWindows(config.targets, launchOptions ?? {});
     }
     return;
   }
@@ -139,8 +142,10 @@ async function executeTerminalWindowsCli(args: string[], output: CliOutput): Pro
       } else {
         await launchManagedTerminalWindows([request.target], request.managedOptions);
       }
-    } else {
+    } else if (request.autoClose === undefined) {
       launchTerminalWindows([request.target]);
+    } else {
+      launchTerminalWindows([request.target], { autoClose: request.autoClose });
     }
     return;
   }

@@ -15,6 +15,7 @@ export interface CliRequest {
   target?: ResolvedTerminalTarget;
   managedOptions?: ManagedTerminalLaunchOptions;
   detached?: boolean;
+  autoClose?: boolean;
   force?: boolean;
 }
 
@@ -22,8 +23,8 @@ export function helpText(): string {
   return `termhelm
 
 Usage:
-  termhelm launch [--detach] --config <path>
-  termhelm launch [--detach] [--label <label>] --title <title> [--cwd <cwd>] --command <command>
+  termhelm launch [--detach] [--auto-close|--no-auto-close] --config <path>
+  termhelm launch [--detach] [--auto-close|--no-auto-close] [--label <label>] --title <title> [--cwd <cwd>] --command <command>
   termhelm kill --config <path>
   termhelm kill --label <label> [--label-scope user|project] [--project-root <path>]
   termhelm reset --label <label> [--label-scope user|project] [--project-root <path>] [--force]
@@ -39,6 +40,8 @@ Options:
   --label-scope user|project   Scope the managed label. Defaults to user.
   --project-root <path>        Project root. Defaults to the resolved --cwd for launch, or current directory for kill/reset.
   --detach                     Return after a managed session is ready and keep its supervisor hidden.
+  --auto-close                 Close terminal UI after its owned process tree stops.
+  --no-auto-close              Preserve terminal UI (the default). Overrides config options.autoClose.
   --force                      With reset, skip the fail-closed liveness check. Use only when nothing is alive.
   --version, -V                Print the termhelm version and exit.
   --help, -h                   Show this help text.
@@ -126,7 +129,8 @@ function hasManagedIdentityFlags(values: CliValues): boolean {
 function inlineManagedOptions(
   values: CliValues,
   label: string,
-  cwd?: string
+  cwd?: string,
+  autoClose?: boolean
 ): ManagedTerminalLaunchOptions {
   const scopeValue = values['label-scope'];
   const projectRoot = values['project-root'];
@@ -148,7 +152,18 @@ function inlineManagedOptions(
     if (scopeValue === 'user') labelScope = { type: 'user' };
   }
 
-  return validateManagedTerminalLaunchOptions({ label, labelScope });
+  return validateManagedTerminalLaunchOptions({ label, labelScope, autoClose });
+}
+
+function readAutoCloseOverride(values: CliValues): boolean | undefined {
+  const autoClose = values['auto-close'] === true;
+  const noAutoClose = values['no-auto-close'] === true;
+  if (autoClose && noAutoClose) {
+    throw new Error('Use either --auto-close or --no-auto-close, not both.');
+  }
+  if (autoClose) return true;
+  if (noAutoClose) return false;
+  return undefined;
 }
 
 export function parseTerminalWindowsCliArgs(args: string[]): CliRequest {
@@ -170,6 +185,8 @@ export function parseTerminalWindowsCliArgs(args: string[]): CliRequest {
       'label-scope': { type: 'string' },
       'project-root': { type: 'string' },
       detach: { type: 'boolean' },
+      'auto-close': { type: 'boolean' },
+      'no-auto-close': { type: 'boolean' },
       force: { type: 'boolean' },
       help: { type: 'boolean', short: 'h' },
       version: { type: 'boolean', short: 'V' }
@@ -183,6 +200,7 @@ export function parseTerminalWindowsCliArgs(args: string[]): CliRequest {
   const values = parsed.values as CliValues;
   const configPath = values.config;
   const detached = values.detach === true;
+  const autoClose = readAutoCloseOverride(values);
   const hasInlineTargetFlags = values.title !== undefined
     || values.cwd !== undefined
     || values.command !== undefined
@@ -191,6 +209,9 @@ export function parseTerminalWindowsCliArgs(args: string[]): CliRequest {
   const hasIdentityFlags = hasManagedIdentityFlags(values);
 
   if (mode === 'kill' && detached) throw new Error('--detach is valid only for managed launch.');
+  if (mode !== 'launch' && autoClose !== undefined) {
+    throw new Error('--auto-close and --no-auto-close are valid only for launch.');
+  }
   if (values.force === true && mode !== 'reset') {
     throw new Error('--force is valid only for reset.');
   }
@@ -198,9 +219,14 @@ export function parseTerminalWindowsCliArgs(args: string[]): CliRequest {
     throw new Error('Use either --config or inline flags, not both; define labels and targets in the config file.');
   }
   if (typeof configPath === 'string') {
-    return detached
-      ? { mode, help: false, version: false, configPath, detached: true }
-      : { mode, help: false, version: false, configPath };
+    return {
+      mode,
+      help: false,
+      version: false,
+      configPath,
+      ...(detached ? { detached: true } : {}),
+      ...(autoClose === undefined ? {} : { autoClose })
+    };
   }
 
   if (mode === 'kill') {
@@ -225,11 +251,17 @@ export function parseTerminalWindowsCliArgs(args: string[]): CliRequest {
     const target = inlineTarget(values)!;
     const managedOptions = label === undefined
       ? undefined
-      : inlineManagedOptions(values, label, target.cwd);
+      : inlineManagedOptions(values, label, target.cwd, autoClose);
     if (detached && !managedOptions) throw new Error('--detach requires a managed --label.');
-    return managedOptions
-      ? { mode, help: false, version: false, target, managedOptions, ...(detached ? { detached: true } : {}) }
-      : { mode, help: false, version: false, target };
+    return {
+      mode,
+      help: false,
+      version: false,
+      target,
+      ...(managedOptions ? { managedOptions } : {}),
+      ...(detached ? { detached: true } : {}),
+      ...(autoClose === undefined ? {} : { autoClose })
+    };
   }
 
   if (hasIdentityFlags) validateManagedTerminalLabel(values.label);
