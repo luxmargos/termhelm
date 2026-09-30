@@ -6,7 +6,7 @@ The default `fresh` flow uses `launchDetachedManagedTerminalWindows()`:
 
 1. The npm launcher starts or replaces four managed terminal/process trees.
 2. A hidden detached supervisor retains authenticated lifecycle ownership.
-3. `fresh.mjs` waits for managed readiness, opens a short-lived health-monitor terminal, and exits so a following npm script can run.
+3. `fresh.mjs` waits for managed readiness, checks service health in the invoking terminal, and exits so a following npm script can run.
 
 The managed targets are:
 
@@ -16,6 +16,8 @@ The managed targets are:
 - Worker parent with a child worker process
 
 All targets use a project-scoped label and `autoClose: true`. Re-running the fresh command authenticates the existing supervisor, shuts down every old process tree, closes completed tabs, and launches a replacement session without opening a separate supervisor terminal.
+The four old daemon windows close on replacement; each `fresh` command returns
+after its health check. The check does not create another terminal window.
 
 ```sh
 pnpm run demo:managed:fresh
@@ -24,7 +26,18 @@ pnpm run demo:managed:fresh
 pnpm run demo:managed:kill
 ```
 
-Because `demo:managed:fresh` exits after readiness, it can participate in an npm chain:
+Check the running services once or watch their status in the current terminal:
+
+```sh
+pnpm run demo:managed:check
+pnpm run demo:managed:watch
+```
+
+`watch` reports changes every five seconds. Press Ctrl+C to stop watching; the
+managed daemons continue running. `kill` stops the managed session using the
+same shutdown timing configured for `fresh`.
+
+Because `demo:managed:fresh` exits after readiness and health checks, it can participate in an npm chain:
 
 ```sh
 pnpm run demo:managed:fresh && node ./your-next-script.mjs

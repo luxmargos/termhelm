@@ -181,6 +181,12 @@ termhelm kill --label "<SESSION_LABEL>"
 termhelm kill --config "<CONFIG_FILE>"
 ```
 
+Managed launches default to a 5-second graceful-stop period. A kill without
+`--shutdown-delay-ms` inherits the running session's grace; use the flag to
+override it, or `--shutdown-delay-ms infinite` to disable automatic force.
+Supervisors launched by older TermHelm versions ignore this new override and
+continue using their original grace period.
+
 `kill` stops the complete session identified by `options.label`; it does not act
 on `replaceLabels`. Use one label per target when targets require independent
 stop control. Plain launches cannot be killed by label.
@@ -237,9 +243,9 @@ and must already exist.
     },
     "replaceLabels": ["<ADDITIONAL_SESSION_LABEL>"],
     "autoClose": false,
-    "shutdownDelayMs": 2500,
+    "shutdownDelayMs": 5000,
     "closeWaitTimeoutMs": 6000,
-    "replaceTimeoutMs": 11500,
+    "replaceTimeoutMs": 21000,
     "exitAfterCommand": true
   }
 }
@@ -269,9 +275,9 @@ Managed defaults are:
 
 - `labelScope`: `{ "type": "user" }`
 - `replaceLabels`: `[]`
-- `shutdownDelayMs`: `2500`
+- `shutdownDelayMs`: `5000`
 - `closeWaitTimeoutMs`: `6000`
-- `replaceTimeoutMs`: `shutdownDelayMs + closeWaitTimeoutMs + 3000`
+- `replaceTimeoutMs`: `shutdownDelayMs + closeWaitTimeoutMs + 10000`
 - `exitAfterCommand`: `true`
 
 A config without `options.label` launches in plain mode. Top-level `detached`
@@ -296,15 +302,23 @@ Windows console-host policy may report `host-managed`. Plain macOS also retains
 a detached watcher so requested closure can continue if the original caller
 exits.
 
-`shutdownDelayMs` is the graceful-stop period before escalation.
+`shutdownDelayMs` is the graceful-stop period before escalation. Set it to
+`null` in config or library options, or use `--shutdown-delay-ms infinite`, to
+wait indefinitely without forced termination. An omitted stop override uses
+the running session's configured grace; a later finite stop request can shorten
+an active infinite wait.
 `closeWaitTimeoutMs` is the following forced-stop confirmation period.
 After platform backend preflight, `replaceTimeoutMs` bounds the complete locked
 replacement attempt across all selected labels; reaching it without
 authoritative confirmation leaves the old record in place and rejects the new
-launch. `kill --config` also uses `replaceTimeoutMs` as its stop deadline. Timeout
-values must be whole milliseconds from `0` through `2147483647` on every
-platform. When `replaceTimeoutMs` is omitted, the derived default must also fit
-within that range.
+launch. An explicit `replaceTimeoutMs` is the exact total deadline, not extra
+headroom. `kill --config` also uses an explicit `replaceTimeoutMs` as its stop
+deadline; without one, kill and reset retain their separate 3,000 ms stop
+headroom (14,000 ms with default shutdown settings). Timeout values must be
+whole milliseconds from `0` through `2147483647` on every platform, or `null`
+for infinite waiting where supported. When `replaceTimeoutMs` is omitted, it
+is infinite when `shutdownDelayMs` is `null`; otherwise the derived default
+must also fit within that range.
 
 ## Library
 
@@ -361,7 +375,9 @@ To stop an active managed session from another process:
 ```ts
 import { killManagedTerminalWindows } from '@luxmargos/termhelm';
 
-const killResult = await killManagedTerminalWindows('<SESSION_LABEL>');
+const killResult = await killManagedTerminalWindows('<SESSION_LABEL>', {
+  shutdownDelayMs: null
+});
 console.log(killResult.status);
 ```
 
@@ -410,8 +426,13 @@ process status without rewriting third-party output.
 
 `killManagedTerminalWindows(label, options)` stops the authenticated managed
 session currently owned by that label and returns `killed` or `not-found`.
-`options.timeoutMs` defaults to 11,500 ms. The operation participates in the
-same generation ordering as launch, so it supersedes older
+`options.shutdownDelayMs` overrides the running session's grace before force;
+when omitted, it inherits that session's launch setting (5,000 ms by default).
+Set it to `null` to disable automatic force. `options.timeoutMs` is a separate
+operation deadline: it defaults to 14,000 ms without a grace override, is
+derived from an explicit grace, and may be set to `null`. Increase it when
+inheriting a longer grace. The operation participates in the same generation
+ordering as launch, so it supersedes older
 queued launches without using a saved PID, terminal title, or generic OS kill
 command.
 
@@ -435,8 +456,12 @@ command.
   disabled, TermHelm never initiates UI closure, but terminals that own their
   native completed-command policy may still report `host-managed`. Linux
   guarantees process-group cleanup, not identical visibility behavior across
-  every emulator. Descendants that leave the owned POSIX process group are
-  outside the portable ownership guarantee.
+  every emulator. POSIX controllers record descendants observed outside their
+  owned process group before graceful and forced shutdown. Those PIDs are
+  diagnostic only and are never signalled; if one remains alive, TermHelm
+  withholds the stopped marker and the same-label replacement fails closed with
+  process details. A daemon that fully reparents before it can be observed
+  remains outside the portable ownership guarantee.
 - On macOS, closing the terminal window that hosts a foreground managed
   supervisor delivers `SIGHUP`, so the supervisor shuts down gracefully and
   clears its record. Windows console close raises `CTRL_CLOSE_EVENT`, which
@@ -488,8 +513,10 @@ A stale endpoint by itself never authorizes automatic replacement.
 The tracked demo mirrors a local `fresh` workflow without containers. Its
 default flow uses `launchDetachedManagedTerminalWindows()` to launch HTTP, web,
 event-stream, and parent/child worker daemons in separate terminals while a
-hidden supervisor retains ownership. After readiness, `fresh` opens a health
-monitor terminal and exits, so it can be followed by another npm script.
+hidden supervisor retains ownership. After readiness, `fresh` checks service
+health in the invoking terminal and exits, so it can be followed by another npm
+script. Re-running it closes the four previous daemon windows before opening
+their replacements.
 
 ```sh
 pnpm run demo:managed:fresh
@@ -497,6 +524,10 @@ pnpm run demo:managed:fresh
 pnpm run demo:managed:fresh
 pnpm run demo:managed:kill
 ```
+
+Use `pnpm run demo:managed:check` for a one-time service check or
+`pnpm run demo:managed:watch` to watch status changes in the current terminal.
+Ctrl+C stops the watcher while the managed daemons continue running.
 
 Use `pnpm run demo:managed:foreground` to compare the intentionally blocking
 `launchManagedTerminalWindows()` flow. Use `pnpm run demo:managed:smoke` for the
@@ -522,14 +553,14 @@ through `PATH` for non-FHS systems.
 | Check | macOS | Windows | Linux |
 | --- | --- | --- | --- |
 | Controller self-test (`-SelfTest`) | N/A | ✅ pwsh 7.6 + powershell.exe 5.1 both exit 0 | N/A |
-| `demo:managed:fresh` (end-to-end with visible terminal windows) | ✅ Terminal.app | ✅ pwsh 7 (default) + powershell.exe 5.1 (forced) both produce 4 daemon windows + health monitor; detached supervisor survives launcher exit; health endpoints respond | ✅ xterm/GNOME Terminal/Konsole |
+| `demo:managed:fresh` (end-to-end with visible terminal windows) | ✅ Terminal.app | ✅ pwsh 7 (default) + powershell.exe 5.1 (forced) produce 4 daemon windows; detached supervisor survives launcher exit; health endpoints respond | ✅ xterm/GNOME Terminal/Konsole |
 | `npx tsc -p tsconfig.json` (build) | ✅ | ✅ | ✅ |
 | `npx vitest run test/platform-controller.test.ts` | ✅ | ✅ | ✅ |
 | `npx vitest run test/managed.test.ts` | ✅ | ✅ | ✅ |
 | `npx vitest run test/cli.test.ts test/cli-core.test.ts` | ✅ | ✅ | ✅ |
 | `npx vitest run test/manager.test.ts` | ✅ | ✅ (some ACL tests skip on non-Win32) | ✅ |
 | `pnpm run demo:managed:smoke` (daemon health contract, no GUI) | ✅ | ✅ | ✅ |
-| `pnpm run demo:managed:fresh` (4 daemon terminal windows + health monitor) | ✅ Terminal.app tabs | ✅ `cmd.exe` console windows via Job Object controller | ✅ GUI terminal emulator windows |
+| `pnpm run demo:managed:fresh` (4 daemon terminal windows; health check in caller) | ✅ Terminal.app tabs | ✅ `cmd.exe` console windows via Job Object controller | ✅ GUI terminal emulator windows |
 | `pnpm run demo:managed:fresh` (2nd run, replacement) | ✅ Authenticated replacement | ✅ 500 ms port-release delay + 60 s `replaceTimeoutMs` | ✅ |
 | `pnpm run demo:managed:kill` | ✅ `killed` | ✅ `killed` | ✅ `killed` |
 | `termhelm reset --label <label> [--force]` (stale session recovery) | ✅ | ✅ Windows `\\.\\pipe` probe + PID liveness | ✅ Unix socket probe + PID liveness |
@@ -582,10 +613,9 @@ not release evidence.
 scripts and the native Linux xterm integration tests inside it under a virtual
 display. It is the fastest way to exercise the Linux managed lifecycle
 (detached launch, authenticated replacement, kill) without a host desktop. The
-`demo:managed:fresh` flow is interactive by design (it awaits the user closing
-the health-monitor terminal), so the container entrypoint
-(`docker/linux/test-managed.sh`) closes that monitor window itself once the
-managed daemons are healthy.
+`demo:managed:fresh` returns after its health check. The container entrypoint
+(`docker/linux/test-managed.sh`) runs it twice to verify replacement, then
+stops the managed session and checks the daemon ports.
 
 Manual release sign-off must additionally cover Windows Terminal and legacy
 Console Host plus GNOME Wayland/Xorg, KDE Konsole, and XFCE Terminal. Record UI
