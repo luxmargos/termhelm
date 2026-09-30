@@ -229,6 +229,21 @@ describe('CLI argument parsing', () => {
     });
   });
 
+  it('parses finite and infinite managed shutdown delays', () => {
+    expect(parseTerminalWindowsCliArgs([
+      'kill', '--label', 'local-dev', '--shutdown-delay-ms', '250'
+    ])).toMatchObject({ managedOptions: { shutdownDelayMs: 250 } });
+    expect(parseTerminalWindowsCliArgs([
+      'kill', '--label', 'local-dev', '--shutdown-delay-ms', 'infinite'
+    ])).toMatchObject({ managedOptions: { shutdownDelayMs: null } });
+    expect(() => parseTerminalWindowsCliArgs([
+      'kill', '--label', 'local-dev', '--shutdown-delay-ms', '-1'
+    ])).toThrow('--shutdown-delay-ms');
+    expect(() => parseTerminalWindowsCliArgs([
+      'reset', '--label', 'local-dev', '--shutdown-delay-ms', '100'
+    ])).toThrow('valid only for managed launch or kill');
+  });
+
   it('rejects target flags in kill mode', () => {
     expect(() => parseTerminalWindowsCliArgs([
       'kill', '--label', 'local-dev', '--title', 'api'

@@ -96,12 +96,18 @@ describe('config validation', () => {
   });
 
   it('validates timeout and boolean option types', () => {
+    expect(validateManagedTerminalLaunchOptions({
+      label: 'dev', shutdownDelayMs: null, replaceTimeoutMs: null
+    })).toMatchObject({ shutdownDelayMs: null, replaceTimeoutMs: null });
     expect(() => validateManagedTerminalLaunchOptions({ label: 'dev', shutdownDelayMs: -1 })).toThrow('shutdownDelayMs');
     expect(() => validateManagedTerminalLaunchOptions({ label: 'dev', shutdownDelayMs: 2.5 })).toThrow('shutdownDelayMs');
     expect(() => validateManagedTerminalLaunchOptions({ label: 'dev', closeWaitTimeoutMs: 0x8000_0000 })).toThrow('closeWaitTimeoutMs');
     expect(() => validateManagedTerminalLaunchOptions({ label: 'dev', replaceTimeoutMs: Number.NaN })).toThrow('replaceTimeoutMs');
     expect(() => validateManagedTerminalLaunchOptions({
       label: 'dev', shutdownDelayMs: 0x7fff_ffff
+    })).toThrow('derived replace timeout');
+    expect(() => validateManagedTerminalLaunchOptions({
+      label: 'dev', closeWaitTimeoutMs: 0x7fff_ffff - 5_000 - 10_000 + 1
     })).toThrow('derived replace timeout');
     expect(() => validateManagedTerminalLaunchOptions({ label: 'dev', autoClose: 'yes' })).toThrow('autoClose');
     expect(() => validateManagedTerminalLaunchOptions({ label: 'dev', exitAfterCommand: 'yes' })).toThrow('exitAfterCommand');

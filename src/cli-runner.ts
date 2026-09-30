@@ -13,7 +13,7 @@ import {
 } from './index.js';
 import {
   DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS,
-  DEFAULT_MANAGED_REPLACE_EXTRA_TIMEOUT_MS,
+  DEFAULT_MANAGED_STOP_EXTRA_TIMEOUT_MS,
   DEFAULT_MANAGED_SHUTDOWN_DELAY_MS
 } from './managed.js';
 
@@ -40,12 +40,16 @@ async function executeTerminalWindowsCli(args: string[], output: CliOutput): Pro
       const options = validateManagedTerminalLaunchOptions(
         readTerminalWindowsConfigOptions(request.configPath)
       );
-      const timeoutMs = options.replaceTimeoutMs
-        ?? (options.shutdownDelayMs ?? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS)
-          + (options.closeWaitTimeoutMs ?? DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS)
-          + DEFAULT_MANAGED_REPLACE_EXTRA_TIMEOUT_MS;
+      const timeoutMs = options.replaceTimeoutMs === undefined
+        ? (options.shutdownDelayMs === null
+          ? null
+          : (options.shutdownDelayMs ?? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS)
+            + (options.closeWaitTimeoutMs ?? DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS)
+            + DEFAULT_MANAGED_STOP_EXTRA_TIMEOUT_MS)
+        : options.replaceTimeoutMs;
       const result = await killManagedTerminalWindows(options.label, {
         labelScope: options.labelScope,
+        ...(options.shutdownDelayMs === undefined ? {} : { shutdownDelayMs: options.shutdownDelayMs }),
         timeoutMs
       });
       if (result.status === 'not-found') {
@@ -59,12 +63,14 @@ async function executeTerminalWindowsCli(args: string[], output: CliOutput): Pro
         readTerminalWindowsConfigOptions(request.configPath)
       );
       const timeoutMs = options.replaceTimeoutMs
-        ?? (options.shutdownDelayMs ?? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS)
-          + (options.closeWaitTimeoutMs ?? DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS)
-          + DEFAULT_MANAGED_REPLACE_EXTRA_TIMEOUT_MS;
+        ?? (options.shutdownDelayMs === null
+          ? null
+          : (options.shutdownDelayMs ?? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS)
+            + (options.closeWaitTimeoutMs ?? DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS)
+            + DEFAULT_MANAGED_STOP_EXTRA_TIMEOUT_MS);
       const result = await resetManagedTerminalWindows(options.label, {
         labelScope: options.labelScope,
-        timeoutMs,
+        timeoutMs: timeoutMs ?? undefined,
         force: request.force === true
       });
       if (result.status === 'not-found') {
@@ -104,6 +110,7 @@ async function executeTerminalWindowsCli(args: string[], output: CliOutput): Pro
     const options = validateManagedTerminalLaunchOptions(request.managedOptions);
     const result = await killManagedTerminalWindows(options.label, {
       labelScope: options.labelScope,
+      ...(options.shutdownDelayMs === undefined ? {} : { shutdownDelayMs: options.shutdownDelayMs }),
       timeoutMs: options.replaceTimeoutMs
     });
     if (result.status === 'not-found') {
@@ -117,7 +124,7 @@ async function executeTerminalWindowsCli(args: string[], output: CliOutput): Pro
     const options = validateManagedTerminalLaunchOptions(request.managedOptions);
     const result = await resetManagedTerminalWindows(options.label, {
       labelScope: options.labelScope,
-      timeoutMs: options.replaceTimeoutMs,
+      timeoutMs: options.replaceTimeoutMs ?? undefined,
       force: request.force === true
     });
     if (result.status === 'not-found') {

@@ -32,6 +32,7 @@ interface StopRequest {
   authenticationToken: string;
   requestId: string;
   reason: ManagedTerminalCloseReason;
+  shutdownDelayMs?: number | null;
 }
 
 export type ManagedControllerState = 'ready' | 'stopping' | 'stopped';
@@ -107,6 +108,15 @@ function validateRequestId(requestId: unknown): asserts requestId is string {
 
 function isCloseReason(value: unknown): value is ManagedTerminalCloseReason {
   return typeof value === 'string' && CLOSE_REASONS.has(value as ManagedTerminalCloseReason);
+}
+
+function isShutdownDelay(value: unknown): value is number | null {
+  return value === null || (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    value <= 0x7fff_ffff
+  );
 }
 
 function parseCloseResult(
@@ -207,14 +217,21 @@ function parseStopRequest(line: Buffer, expectedToken: string): StopRequest {
   if (typeof value.authenticationToken !== 'string' || !tokenMatches(value.authenticationToken, expectedToken)) {
     throw Object.assign(new Error('Control authentication failed.'), { requestId });
   }
-  if (value.type !== 'stop' || requestId === '' || !isCloseReason(value.reason)) {
+  const shutdownDelayMs = value.shutdownDelayMs;
+  if (
+    value.type !== 'stop' ||
+    requestId === '' ||
+    !isCloseReason(value.reason) ||
+    (shutdownDelayMs !== undefined && !isShutdownDelay(shutdownDelayMs))
+  ) {
     throw Object.assign(new Error('Invalid control request.'), { requestId });
   }
   return {
     type: 'stop',
     authenticationToken: value.authenticationToken,
     requestId,
-    reason: value.reason
+    reason: value.reason,
+    ...(shutdownDelayMs === undefined ? {} : { shutdownDelayMs })
   };
 }
 
@@ -301,7 +318,7 @@ function addBoundedChunk(buffer: Buffer, chunk: Buffer): { line?: Buffer; traili
 export async function openManagedControlServer(input: {
   endpoint: string;
   authenticationToken: string;
-  onStop(reason: ManagedTerminalCloseReason): Promise<ManagedTerminalCloseResult>;
+  onStop(reason: ManagedTerminalCloseReason, shutdownDelayMs?: number | null): Promise<ManagedTerminalCloseResult>;
   sessionId?: string;
   controllerTargetIds?: readonly string[];
   onControllerState?(targetId: string, state: ManagedControllerState): void | Promise<void>;
@@ -409,7 +426,7 @@ export async function openManagedControlServer(input: {
       socket.setTimeout(0);
       socket.pause();
       void Promise.resolve()
-        .then(() => input.onStop(request.reason))
+        .then(() => input.onStop(request.reason, request.shutdownDelayMs))
         .then(
           result => {
             try {
@@ -685,28 +702,34 @@ export async function requestManagedSessionStop(input: {
   authenticationToken: string;
   requestId: string;
   reason?: ManagedTerminalCloseReason;
-  timeoutMs: number;
+  shutdownDelayMs?: number | null;
+  timeoutMs: number | null;
 }): Promise<ManagedTerminalCloseResult> {
   validateEndpoint(input.endpoint);
   validateAuthenticationToken(input.authenticationToken);
   validateRequestId(input.requestId);
   if (input.reason !== undefined && !isCloseReason(input.reason)) throw new Error('Managed terminal close reason is invalid.');
-  if (!Number.isFinite(input.timeoutMs) || input.timeoutMs <= 0) {
-    throw new Error('Managed terminal control timeout must be a positive finite number.');
+  if (input.shutdownDelayMs !== undefined && !isShutdownDelay(input.shutdownDelayMs)) {
+    throw new Error('Managed terminal shutdown delay must be an integer from 0 through 2147483647, or null for infinite waiting.');
+  }
+  if (input.timeoutMs !== null && (!Number.isFinite(input.timeoutMs) || input.timeoutMs <= 0)) {
+    throw new Error('Managed terminal control timeout must be a positive finite number or null for infinite waiting.');
   }
 
   return await new Promise<ManagedTerminalCloseResult>((resolvePromise, reject) => {
     const socket = createConnection(input.endpoint);
     let buffer: Buffer<ArrayBufferLike> = Buffer.alloc(0);
     let settled = false;
-    const timer = setTimeout(
-      () => finish(new Error(`Timed out after ${input.timeoutMs}ms while requesting managed terminal shutdown.`)),
-      input.timeoutMs
-    );
+    const timer = input.timeoutMs === null
+      ? null
+      : setTimeout(
+        () => finish(new Error(`Timed out after ${input.timeoutMs}ms while requesting managed terminal shutdown.`)),
+        input.timeoutMs
+      );
     const finish = (error?: Error, result?: ManagedTerminalCloseResult): void => {
       if (settled) return;
       settled = true;
-      clearTimeout(timer);
+      if (timer !== null) clearTimeout(timer);
       socket.destroy();
       if (error) reject(error);
       else if (result) resolvePromise(result);
@@ -718,7 +741,8 @@ export async function requestManagedSessionStop(input: {
         type: 'stop',
         authenticationToken: input.authenticationToken,
         requestId: input.requestId,
-        reason: input.reason ?? 'replaced'
+        reason: input.reason ?? 'replaced',
+        ...(input.shutdownDelayMs === undefined ? {} : { shutdownDelayMs: input.shutdownDelayMs })
       };
       // Keep the writable half open while shutdown is in progress. A client
       // FIN would make Node's default non-half-open server socket close before

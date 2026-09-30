@@ -217,6 +217,17 @@ describe('CLI entry point', () => {
     expect(messages.stderr).toEqual([]);
   });
 
+  it('uses the fourteen-second default deadline for a configured kill', async () => {
+    const messages = output();
+    const path = configFile({ label: 'dev' });
+
+    await expect(runTerminalWindowsCli(['kill', '--config', path], messages.sink)).resolves.toBe(0);
+    expect(api.killManagedTerminalWindows).toHaveBeenCalledWith('dev', {
+      labelScope: { type: 'user' },
+      timeoutMs: 14_000
+    });
+  });
+
   it('uses config identity and derived shutdown timing for kill without validating targets', async () => {
     const messages = output();
     const path = configFile({
@@ -229,7 +240,24 @@ describe('CLI entry point', () => {
     await expect(runTerminalWindowsCli(['kill', '--config', path], messages.sink)).resolves.toBe(0);
     expect(api.killManagedTerminalWindows).toHaveBeenCalledWith('dev', {
       labelScope: { type: 'project', root: expect.any(String) },
+      shutdownDelayMs: 20_000,
       timeoutMs: 43_000
+    });
+  });
+
+  it('preserves an explicit infinite kill timeout with a finite shutdown delay', async () => {
+    const messages = output();
+    const path = configFile({
+      label: 'dev',
+      shutdownDelayMs: 2_000,
+      replaceTimeoutMs: null
+    });
+
+    await expect(runTerminalWindowsCli(['kill', '--config', path], messages.sink)).resolves.toBe(0);
+    expect(api.killManagedTerminalWindows).toHaveBeenCalledWith('dev', {
+      labelScope: { type: 'user' },
+      shutdownDelayMs: 2_000,
+      timeoutMs: null
     });
   });
 
@@ -257,6 +285,18 @@ describe('CLI entry point', () => {
     });
     expect(messages.stdout).toEqual(['Reset stale managed terminal session "dev" (00000000-0000-4000-8000-000000000003).']);
     expect(messages.stderr).toEqual([]);
+  });
+
+  it('keeps the fourteen-second default for a configured reset', async () => {
+    const messages = output();
+    const path = configFile({ label: 'dev' });
+
+    await expect(runTerminalWindowsCli(['reset', '--config', path], messages.sink)).resolves.toBe(0);
+    expect(api.resetManagedTerminalWindows).toHaveBeenCalledWith('dev', {
+      labelScope: { type: 'user' },
+      timeoutMs: 14_000,
+      force: false
+    });
   });
 
   it('passes --force through to reset', async () => {

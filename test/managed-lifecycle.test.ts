@@ -11,7 +11,7 @@ const fakePlatform = vi.hoisted(() => {
     active: boolean;
     closeCalls: number;
     disposeCalls: number;
-    onRequestClose?: () => void;
+    onRequestClose?: (shutdownDelayMs?: number | null) => void;
     corruptStoppedMarker(): void;
     finish(forced?: boolean): void;
   }
@@ -62,7 +62,9 @@ const fakePlatform = vi.hoisted(() => {
       stoppedPath: options.stoppedPath,
       failedPath: options.failedPath,
       forcedPath: options.forcedPath,
-      requestClose: vi.fn(() => model.onRequestClose ? model.onRequestClose() : model.finish()),
+      requestClose: vi.fn((shutdownDelayMs?: number | null) =>
+        model.onRequestClose ? model.onRequestClose(shutdownDelayMs) : model.finish()
+      ),
       waitUntilReady: vi.fn(() => true),
       waitUntilStopped: vi.fn(() => !model.active),
       wasForced: vi.fn(() => false),
@@ -160,6 +162,38 @@ describe('managed lifecycle state machine', () => {
     expect(preflightIndex).toBeGreaterThanOrEqual(0);
     expect(deadlineIndex).toBeGreaterThan(preflightIndex);
     expect(locksIndex).toBeGreaterThan(deadlineIndex);
+  });
+
+  it('uses a five-second grace for managed launches without a shutdown override', async () => {
+    fakePlatform.reset();
+    const session = startManagedTerminalWindows([target('default grace')], {
+      label: `default-grace-${randomUUID()}`
+    });
+    await session.ready;
+    expect(fakePlatform.launch).toHaveBeenCalledWith(
+      expect.any(Object),
+      expect.any(Object),
+      expect.objectContaining({ gracefulShutdownMs: 5_000 })
+    );
+    await session.close();
+  });
+
+  it('gives default replacement extra launch time without extending an explicit deadline', async () => {
+    fakePlatform.reset();
+    const session = startManagedTerminalWindows([target('default replacement')], {
+      label: `default-replacement-${randomUUID()}`
+    });
+    expect(session).toHaveProperty('replaceTimeoutMs', 21_000);
+    await session.ready;
+    await session.close();
+
+    const explicit = startManagedTerminalWindows([target('explicit replacement')], {
+      label: `explicit-replacement-${randomUUID()}`,
+      replaceTimeoutMs: 1_000
+    });
+    expect(explicit).toHaveProperty('replaceTimeoutMs', 1_000);
+    await explicit.ready;
+    await explicit.close();
   });
 
   it('handles wrapper shutdown signals and restores signal listeners', async () => {
@@ -266,6 +300,92 @@ describe('managed lifecycle state machine', () => {
       status: 'not-found',
       label
     });
+  });
+
+  it('inherits an infinite session grace when kill omits the shutdown override', async () => {
+    fakePlatform.reset();
+    const label = `inherit-kill-${randomUUID()}`;
+    const session = startManagedTerminalWindows([target('infinite grace')], {
+      label,
+      shutdownDelayMs: null,
+      replaceTimeoutMs: null
+    });
+    await session.ready;
+    const model = fakePlatform.controllers.find(controller => controller.sessionId === session.id)!;
+    const requestedDelays: Array<number | null | undefined> = [];
+    model.onRequestClose = shutdownDelayMs => {
+      requestedDelays.push(shutdownDelayMs);
+      model.finish();
+    };
+
+    await expect(killManagedTerminalWindows(label)).resolves.toMatchObject({
+      status: 'killed', label, sessionId: session.id
+    });
+    expect(requestedDelays[0]).toBeNull();
+    await expect(session.closed).resolves.toMatchObject({ reason: 'closed' });
+  });
+
+  it('inherits the predecessor grace when replacement omits the shutdown override', async () => {
+    fakePlatform.reset();
+    const label = `inherit-replace-${randomUUID()}`;
+    const predecessor = startManagedTerminalWindows([target('long grace')], {
+      label,
+      shutdownDelayMs: 20_000,
+      replaceTimeoutMs: 25_000
+    });
+    await predecessor.ready;
+    const model = fakePlatform.controllers.find(controller => controller.sessionId === predecessor.id)!;
+    const requestedDelays: Array<number | null | undefined> = [];
+    model.onRequestClose = shutdownDelayMs => {
+      requestedDelays.push(shutdownDelayMs);
+      model.finish();
+    };
+
+    const replacement = startManagedTerminalWindows([target('replacement')], {
+      label,
+      replaceTimeoutMs: 4_000
+    });
+    await replacement.ready;
+    expect(requestedDelays[0]).toBe(20_000);
+    await expect(predecessor.closed).resolves.toMatchObject({ reason: 'replaced' });
+    await replacement.close();
+  });
+
+  it('lets a later finite kill supersede and shorten an infinite kill', async () => {
+    fakePlatform.reset();
+    const label = `shorten-infinite-${randomUUID()}`;
+    const session = startManagedTerminalWindows([target('shorten infinite')], {
+      label,
+      shutdownDelayMs: null,
+      replaceTimeoutMs: null
+    });
+    await session.ready;
+    const model = fakePlatform.controllers.find(controller => controller.sessionId === session.id)!;
+    const requestedDelays: Array<number | null | undefined> = [];
+    model.onRequestClose = shutdownDelayMs => {
+      requestedDelays.push(shutdownDelayMs);
+      if (shutdownDelayMs === 0) model.finish(true);
+    };
+
+    const firstKillResult = killManagedTerminalWindows(label, {
+      shutdownDelayMs: null,
+      timeoutMs: null
+    }).then(
+      value => ({ value }),
+      error => ({ error })
+    );
+    await vi.waitFor(() => expect(requestedDelays).toContain(null));
+
+    await expect(killManagedTerminalWindows(label, {
+      shutdownDelayMs: 0,
+      timeoutMs: 4_000
+    })).resolves.toMatchObject({ status: 'killed', label, sessionId: session.id });
+
+    expect(await firstKillResult).toMatchObject({
+      error: expect.objectContaining({ message: expect.stringContaining('superseded') })
+    });
+    expect(requestedDelays).toContain(0);
+    await expect(session.closed).resolves.toMatchObject({ forcedTargetIds: [model.id] });
   });
 
   it('uses a kill request to supersede an older queued launch', async () => {

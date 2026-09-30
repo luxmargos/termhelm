@@ -329,6 +329,7 @@ interface WindowsControllerArgumentValues {
   stoppedFile: string;
   failedFile: string;
   forcedFile: string;
+  shutdownRequestFile: string;
   graceMs: string;
   forceWaitMs: string;
   supervisorPid: string;
@@ -408,7 +409,8 @@ export function launchWindowsTerminalController(
       stoppedFile: control.stoppedPath,
       failedFile: control.failedPath,
       forcedFile: control.forcedPath,
-      graceMs: String(control.gracefulShutdownMs),
+      shutdownRequestFile: control.shutdownRequestPath,
+      graceMs: control.gracefulShutdownMs === null ? '-1' : String(control.gracefulShutdownMs),
       forceWaitMs: String(options.closeWaitTimeoutMs ?? 6_000),
       supervisorPid: String(options.supervisorPid ?? 0),
       shutdownToken: options.shutdownTokenPath ?? '',

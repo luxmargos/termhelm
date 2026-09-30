@@ -21,7 +21,11 @@ import {
   parsePosixSidecarPayload,
   waitAndFinalizePosixRunner
 } from '../src/platforms/posix-sidecar.js';
-import { createTerminalControlPaths, type TerminalControlPaths } from '../src/platforms/controller.js';
+import {
+  createTerminalControlPaths,
+  MarkerTerminalProcessController,
+  type TerminalControlPaths
+} from '../src/platforms/controller.js';
 import { buildSupervisedPosixCommand, posixShellQuote } from '../src/shell.js';
 import type { InternalTerminalLaunchOptions, TerminalTarget } from '../src/types.js';
 
@@ -134,7 +138,7 @@ function writeProcessTree(directory: string, termBehavior: 'ignore' | 'exit', ig
 
 function launchWrapper(
   target: TerminalTarget,
-  gracefulShutdownMs = 250,
+  gracefulShutdownMs: number | null = 250,
   extraOptions: InternalTerminalLaunchOptions = {},
   shellPath = process.env.SHELL,
   providedControl?: TerminalControlPaths,
@@ -509,6 +513,50 @@ describe.skipIf(process.platform === 'win32')('POSIX Node group-leader runner', 
     expect(processExists(unrelated.pid!)).toBe(true);
   });
 
+  it('withholds stopped acknowledgement while an observed descendant survives outside the owned group', async () => {
+    const directory = temporaryDirectory();
+    const scriptPath = join(directory, 'escape.mjs');
+    const escapedPidPath = join(directory, 'escaped.pid');
+    writeFileSync(scriptPath, [
+      "import { spawn } from 'node:child_process';",
+      "import { writeFileSync } from 'node:fs';",
+      "const escaped = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { detached: true, stdio: 'ignore' });",
+      "writeFileSync(process.env.ESCAPED_PID_PATH, `${escaped.pid}\\n`);",
+      'escaped.unref();',
+      'setInterval(() => {}, 1_000);'
+    ].join('\n'));
+    const { child, control } = launchWrapper({
+      title: 'escaped descendant',
+      cwd: directory,
+      command: `${posixShellQuote(process.execPath)} ${posixShellQuote(scriptPath)}`,
+      env: { ESCAPED_PID_PATH: escapedPidPath }
+    }, 250);
+    await waitFor(() => existsSync(control.readyPath) && existsSync(escapedPidPath));
+    const escapedPid = readPid(escapedPidPath);
+
+    try {
+      rmSync(control.targetTokenPath);
+      const diagnosticPath = `${control.stoppedPath}.termination-blocked.json`;
+      await waitFor(() => existsSync(diagnosticPath));
+      expect(existsSync(control.stoppedPath)).toBe(false);
+      expect(processExists(escapedPid)).toBe(true);
+      expect(JSON.parse(readFileSync(diagnosticPath, 'utf8'))).toMatchObject({
+        state: 'termination-blocked',
+        inspectionFailed: false,
+        processes: [expect.objectContaining({ pid: escapedPid })]
+      });
+
+      process.kill(escapedPid, 'SIGKILL');
+      await waitFor(() => existsSync(control.stoppedPath));
+      await waitForExit(child);
+      expect(existsSync(diagnosticPath)).toBe(false);
+    } finally {
+      if (processExists(escapedPid)) {
+        try { process.kill(escapedPid, 'SIGKILL'); } catch { /* The escaped child already exited. */ }
+      }
+    }
+  });
+
   it('forces an uncooperative tree from inside the live group leader and never harms an unrelated process', async () => {
     const directory = temporaryDirectory();
     const tree = writeProcessTree(directory, 'ignore');
@@ -537,6 +585,37 @@ describe.skipIf(process.platform === 'win32')('POSIX Node group-leader runner', 
     expect(existsSync(control.failedPath)).toBe(false);
     expect(ownedPids.every(pid => !processExists(pid))).toBe(true);
     expect(processExists(unrelated.pid!)).toBe(true);
+  });
+
+  it('waits indefinitely until a later finite request enables forced shutdown', async () => {
+    const directory = temporaryDirectory();
+    const tree = writeProcessTree(directory, 'ignore');
+    const target: TerminalTarget = {
+      title: 'infinite grace',
+      cwd: directory,
+      command: `${posixShellQuote(process.execPath)} ${posixShellQuote(tree.rootScriptPath)}`,
+      env: tree.environment
+    };
+    const { child, control } = launchWrapper(target, null);
+    await waitFor(() => existsSync(control.readyPath)
+      && existsSync(tree.rootPidPath)
+      && existsSync(tree.childPidPath)
+      && existsSync(tree.grandchildPidPath));
+    const ownedPids = [readPid(tree.rootPidPath), readPid(tree.childPidPath), readPid(tree.grandchildPidPath)];
+    const controller = new MarkerTerminalProcessController(control);
+
+    controller.requestClose(null);
+    await waitFor(() => existsSync(control.stoppingPath));
+    await new Promise(resolve => setTimeout(resolve, 300));
+    expect(existsSync(control.forcedPath)).toBe(false);
+    expect(existsSync(control.stoppedPath)).toBe(false);
+    expect(ownedPids.every(processExists)).toBe(true);
+
+    controller.requestClose(0);
+    await waitFor(() => existsSync(control.stoppedPath));
+    await waitForExit(child);
+    expect(existsSync(control.forcedPath)).toBe(true);
+    expect(ownedPids.every(pid => !processExists(pid))).toBe(true);
   });
 
   it('finalizes the owned tree when Terminal destroys the wrapper and sends SIGHUP to the foreground group', async () => {

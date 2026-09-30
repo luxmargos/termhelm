@@ -1097,8 +1097,8 @@ export async function withManagedLabelLocks<T>(
   callback: () => T | Promise<T>,
   options: ManagedManagerStorageOptions = {}
 ): Promise<T> {
-  if (!Number.isFinite(timeoutMs) || timeoutMs < 0) {
-    throw new Error('Managed terminal lock timeout must be a non-negative finite number.');
+  if ((timeoutMs !== Number.POSITIVE_INFINITY && !Number.isFinite(timeoutMs)) || timeoutMs < 0) {
+    throw new Error('Managed terminal lock timeout must be a non-negative number or positive infinity.');
   }
   const identitiesByKey = new Map<string, ManagedLabelIdentity>();
   for (const identity of identities) {

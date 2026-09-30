@@ -24,9 +24,9 @@ export function helpText(): string {
 
 Usage:
   termhelm launch [--detach] [--auto-close|--no-auto-close] --config <path>
-  termhelm launch [--detach] [--auto-close|--no-auto-close] [--label <label>] --title <title> [--cwd <cwd>] --command <command>
+  termhelm launch [--detach] [--auto-close|--no-auto-close] [--label <label>] [--shutdown-delay-ms <milliseconds|infinite>] --title <title> [--cwd <cwd>] --command <command>
   termhelm kill --config <path>
-  termhelm kill --label <label> [--label-scope user|project] [--project-root <path>]
+  termhelm kill --label <label> [--label-scope user|project] [--project-root <path>] [--shutdown-delay-ms <milliseconds|infinite>]
   termhelm reset --label <label> [--label-scope user|project] [--project-root <path>] [--force]
 
 Options:
@@ -39,6 +39,7 @@ Options:
   --label <label>              Enable managed launch behavior, or select the session to kill/reset.
   --label-scope user|project   Scope the managed label. Defaults to user.
   --project-root <path>        Project root. Defaults to the resolved --cwd for launch, or current directory for kill/reset.
+  --shutdown-delay-ms <value>  Grace before force. Launch defaults to 5000; kill inherits the session's grace when omitted.
   --detach                     Return after a managed session is ready and keep its supervisor hidden.
   --auto-close                 Close terminal UI after its owned process tree stops.
   --no-auto-close              Preserve terminal UI (the default). Overrides config options.autoClose.
@@ -123,7 +124,23 @@ function inlineTarget(values: CliValues): ResolvedTerminalTarget | undefined {
 }
 
 function hasManagedIdentityFlags(values: CliValues): boolean {
-  return values.label !== undefined || values['label-scope'] !== undefined || values['project-root'] !== undefined;
+  return values.label !== undefined
+    || values['label-scope'] !== undefined
+    || values['project-root'] !== undefined
+    || values['shutdown-delay-ms'] !== undefined;
+}
+
+function readShutdownDelay(value: CliValues['shutdown-delay-ms']): number | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === 'infinite') return null;
+  if (typeof value !== 'string' || !/^[0-9]+$/.test(value)) {
+    throw new Error('--shutdown-delay-ms must be an integer from 0 through 2147483647, or infinite.');
+  }
+  const milliseconds = Number(value);
+  if (!Number.isSafeInteger(milliseconds) || milliseconds > 0x7fff_ffff) {
+    throw new Error('--shutdown-delay-ms must be an integer from 0 through 2147483647, or infinite.');
+  }
+  return milliseconds;
 }
 
 function inlineManagedOptions(
@@ -152,7 +169,12 @@ function inlineManagedOptions(
     if (scopeValue === 'user') labelScope = { type: 'user' };
   }
 
-  return validateManagedTerminalLaunchOptions({ label, labelScope, autoClose });
+  return validateManagedTerminalLaunchOptions({
+    label,
+    labelScope,
+    autoClose,
+    shutdownDelayMs: readShutdownDelay(values['shutdown-delay-ms'])
+  });
 }
 
 function readAutoCloseOverride(values: CliValues): boolean | undefined {
@@ -184,6 +206,7 @@ export function parseTerminalWindowsCliArgs(args: string[]): CliRequest {
       label: { type: 'string' },
       'label-scope': { type: 'string' },
       'project-root': { type: 'string' },
+      'shutdown-delay-ms': { type: 'string' },
       detach: { type: 'boolean' },
       'auto-close': { type: 'boolean' },
       'no-auto-close': { type: 'boolean' },
@@ -214,6 +237,9 @@ export function parseTerminalWindowsCliArgs(args: string[]): CliRequest {
   }
   if (values.force === true && mode !== 'reset') {
     throw new Error('--force is valid only for reset.');
+  }
+  if (values['shutdown-delay-ms'] !== undefined && mode === 'reset') {
+    throw new Error('--shutdown-delay-ms is valid only for managed launch or kill.');
   }
   if (typeof configPath === 'string' && (hasIdentityFlags || hasInlineTargetFlags)) {
     throw new Error('Use either --config or inline flags, not both; define labels and targets in the config file.');

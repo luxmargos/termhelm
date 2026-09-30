@@ -205,7 +205,7 @@ describe('managed control channel', () => {
         timeoutMs: 1_000
       })).resolves.toEqual({ reason: 'replaced', forcedTargetIds: [], uiCloseResults: [], warnings: [] });
       expect(onStop).toHaveBeenCalledOnce();
-      expect(onStop).toHaveBeenCalledWith('replaced');
+      expect(onStop).toHaveBeenCalledWith('replaced', undefined);
     } finally {
       await server.close();
     }
@@ -229,6 +229,33 @@ describe('managed control channel', () => {
         requestId: randomUUID(),
         timeoutMs: 1_000
       })).resolves.toMatchObject({ reason: 'replaced' });
+    } finally {
+      await server.close();
+    }
+  });
+
+  it('forwards explicit finite and infinite shutdown delays', async () => {
+    const path = endpoint();
+    const onStop = vi.fn(async reason => ({ reason, forcedTargetIds: [], uiCloseResults: [], warnings: [] }));
+    const server = await openManagedControlServer({ endpoint: path, authenticationToken: TOKEN, onStop });
+    try {
+      await expect(requestManagedSessionStop({
+        endpoint: path,
+        authenticationToken: TOKEN,
+        requestId: randomUUID(),
+        shutdownDelayMs: null,
+        timeoutMs: null
+      })).resolves.toMatchObject({ reason: 'replaced' });
+      expect(onStop).toHaveBeenNthCalledWith(1, 'replaced', null);
+
+      await expect(requestManagedSessionStop({
+        endpoint: path,
+        authenticationToken: TOKEN,
+        requestId: randomUUID(),
+        shutdownDelayMs: 125,
+        timeoutMs: 1_000
+      })).resolves.toMatchObject({ reason: 'replaced' });
+      expect(onStop).toHaveBeenNthCalledWith(2, 'replaced', 125);
     } finally {
       await server.close();
     }

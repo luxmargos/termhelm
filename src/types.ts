@@ -57,12 +57,12 @@ export interface ManagedTerminalLaunchOptions extends TerminalLaunchOptions {
   labelScope?: ManagedTerminalLabelScope;
   /** Additional labels to replace. The current label is always replaced automatically. */
   replaceLabels?: string[];
-  /** Graceful shutdown period before force is used. Defaults to 2,500 ms. */
-  shutdownDelayMs?: number;
+  /** Graceful shutdown period before force is used. Defaults to 5,000 ms; null waits indefinitely. */
+  shutdownDelayMs?: number | null;
   /** Time allowed to confirm forced shutdown. Defaults to 6,000 ms. */
   closeWaitTimeoutMs?: number;
-  /** Total deadline for replacement acknowledgement. */
-  replaceTimeoutMs?: number;
+  /** Exact total replacement deadline. Defaults to shutdown grace + forced confirmation + 10,000 ms; null waits indefinitely. */
+  replaceTimeoutMs?: number | null;
 }
 
 export type ManagedTerminalCloseReason =
@@ -110,8 +110,10 @@ export interface DetachedManagedTerminalLaunchResult {
 export interface ManagedTerminalKillOptions {
   /** User-global by default, or explicitly scoped to a canonical project root. */
   labelScope?: ManagedTerminalLabelScope;
-  /** Total deadline for locating and stopping the managed session. */
-  timeoutMs?: number;
+  /** Override the running session's grace period; omitted inherits it, null disables force. */
+  shutdownDelayMs?: number | null;
+  /** Total deadline for locating and stopping the managed session. Null waits indefinitely. */
+  timeoutMs?: number | null;
 }
 
 export type ManagedTerminalKillResult =

@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { existsSync, mkdirSync, renameSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import type { TerminalUiCloseOutcome } from '../types.js';
@@ -18,12 +18,13 @@ export interface TerminalControlPaths {
   sessionId: string;
   directory: string;
   targetTokenPath: string;
+  shutdownRequestPath: string;
   readyPath: string;
   stoppingPath: string;
   stoppedPath: string;
   failedPath: string;
   forcedPath: string;
-  gracefulShutdownMs: number;
+  gracefulShutdownMs: number | null;
   ownsDirectory: boolean;
   windowsDirectoryIdentity?: string;
 }
@@ -37,12 +38,13 @@ export interface TerminalControllerOptions {
   controlDirectory?: string;
   stateDirectory?: string;
   targetTokenPath?: string;
+  shutdownRequestPath?: string;
   readyPath?: string;
   stoppingPath?: string;
   stoppedPath?: string;
   failedPath?: string;
   forcedPath?: string;
-  gracefulShutdownMs?: number;
+  gracefulShutdownMs?: number | null;
 }
 
 export interface TerminalProcessController {
@@ -52,7 +54,7 @@ export interface TerminalProcessController {
   readonly stoppedPath: string;
   readonly failedPath: string;
   readonly forcedPath: string;
-  requestClose(): void;
+  requestClose(shutdownDelayMs?: number | null): void;
   waitUntilReady(timeoutMs?: number): boolean;
   waitUntilStopped(timeoutMs?: number): boolean;
   wasForced(): boolean;
@@ -196,12 +198,15 @@ export function createTerminalControlPaths(options: TerminalControllerOptions = 
     sessionId,
     directory,
     targetTokenPath: options.targetTokenPath ?? join(directory, ownsDirectory ? 'alive' : `${id}.alive`),
+    shutdownRequestPath: options.shutdownRequestPath ?? join(directory, ownsDirectory ? 'shutdown-delay' : `${id}.shutdown-delay`),
     readyPath: options.readyPath ?? join(directory, markerName('ready')),
     stoppingPath: options.stoppingPath ?? join(directory, markerName('stopping')),
     stoppedPath: options.stoppedPath ?? join(directory, markerName('stopped')),
     failedPath: options.failedPath ?? join(directory, markerName('failed')),
     forcedPath: options.forcedPath ?? join(directory, markerName('forced')),
-    gracefulShutdownMs: Math.max(0, options.gracefulShutdownMs ?? 2000),
+    gracefulShutdownMs: options.gracefulShutdownMs === null
+      ? null
+      : Math.max(0, options.gracefulShutdownMs ?? 2000),
     ownsDirectory,
     windowsDirectoryIdentity
   };
@@ -242,7 +247,24 @@ export class MarkerTerminalProcessController implements TerminalProcessControlle
     this.forcedPath = control.forcedPath;
   }
 
-  requestClose(): void {
+  requestClose(shutdownDelayMs: number | null = this.control.gracefulShutdownMs): void {
+    const requestedForceAt = shutdownDelayMs === null ? null : Date.now() + shutdownDelayMs;
+    let forceAt = requestedForceAt;
+    try {
+      const existing = JSON.parse(readFileSync(this.control.shutdownRequestPath, 'utf8')) as { forceAt?: unknown };
+      if (existing.forceAt === null) {
+        forceAt = requestedForceAt;
+      } else if (typeof existing.forceAt === 'number' && Number.isSafeInteger(existing.forceAt)) {
+        forceAt = requestedForceAt === null ? existing.forceAt : Math.min(existing.forceAt, requestedForceAt);
+      }
+    } catch {
+      // A missing request is expected on the first close. Invalid content is
+      // replaced inside the private controller directory.
+    }
+    writeTerminalMarker(
+      this.control.shutdownRequestPath,
+      `${JSON.stringify({ version: 1, forceAt })}\n`
+    );
     rmSync(this.control.targetTokenPath, { force: true });
   }
 
