@@ -1,52 +1,26 @@
 #!/usr/bin/env node
-import { fileURLToPath } from 'node:url';
-import {
-  launchDetachedManagedTerminalWindows,
-  launchTerminalWindows,
-  posixShellQuote,
-  windowsCmdQuote
-} from '../../dist/index.js';
+import { launchDetachedManagedTerminalWindows } from '../../dist/index.js';
+import { checkDemoHealth } from './health.mjs';
 import {
   demoEnvironment,
   demoManagedOptions,
-  demoRoot,
   demoTargets
 } from './session.mjs';
 
-const quote = process.platform === 'win32' ? windowsCmdQuote : posixShellQuote;
-const command = name => `${quote(process.execPath)} ${quote(fileURLToPath(new URL(`./${name}.mjs`, import.meta.url)))}`;
-
-console.log('[demo-fresh] replacing the managed session in a hidden detached supervisor');
-let result;
+console.log('[demo-fresh] starting or replacing the managed session in a hidden detached supervisor');
 try {
-  result = await launchDetachedManagedTerminalWindows(
+  const result = await launchDetachedManagedTerminalWindows(
     demoTargets(),
     demoManagedOptions()
   );
+  console.log(`[demo-fresh] detached session ready: label=${result.label} session=${result.sessionId}`);
+  await checkDemoHealth(demoEnvironment());
+  console.log('[demo-fresh] health check passed; the four managed daemon windows remain open');
+  console.log('[demo-fresh] stop them with: pnpm run demo:managed:kill');
 } catch (error) {
   const detail = error instanceof Error ? error.stack ?? error.message : String(error);
-  console.error('[demo-fresh] managed launch failed before all target terminals became ready:');
+  console.error('[demo-fresh] managed launch or health check failed:');
   console.error(detail);
-  console.error('[demo-fresh] no health monitor was opened; inspect the target/controller diagnostic above.');
+  console.error('[demo-fresh] check terminal diagnostics; stop any surviving demo session with: pnpm run demo:managed:kill');
   process.exitCode = 1;
-  process.exit();
 }
-console.log(`[demo-fresh] detached session ready: label=${result.label} session=${result.sessionId}`);
-
-// On Windows the controller (a child of this process) is killed when this
-// process exits, taking the terminal window with it. Keep this process alive
-// until the health monitor terminal closes so the window stays visible.
-const healthMonitor = launchTerminalWindows([
-  {
-    title: 'termhelm-demo-health-monitor',
-    cwd: demoRoot,
-    command: command('monitor'),
-    env: demoEnvironment(),
-    exitMessage: '[demo] Health monitor completed.'
-  }
-], { autoClose: true, exitAfterCommand: false });
-
-console.log('[demo-fresh] launched the health monitor');
-console.log('[demo-fresh] run this command again in another terminal to test authenticated replacement');
-await healthMonitor.closed;
-console.log('[demo-fresh] health monitor closed');

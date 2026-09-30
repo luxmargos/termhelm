@@ -2,11 +2,8 @@
 # Linux container entrypoint: exercise the demo:managed:* scripts and the
 # native Linux integration tests under Xvfb + xterm.
 #
-# demo:managed:fresh is interactive by design: it launches a health-monitor
-# terminal with exitAfterCommand=false and then awaits that window closing.
-# In a headless container we close the monitor window ourselves once the
-# detached managed daemons are healthy, which lets fresh.mjs complete so the
-# rest of the managed flow (replacement, kill) can run non-interactively.
+# demo:managed:fresh returns after its detached managed session and service
+# health checks are ready, so the same flow runs without terminal UI input.
 set -euo pipefail
 
 log() { printf '\n\033[1;34m[termhelm-linux]\033[0m %s\n' "$*"; }
@@ -93,68 +90,13 @@ wait_for_daemons() {
   return 1
 }
 
-# Run demo:managed:fresh in the background, wait for fresh.mjs to launch its
-# health-monitor terminal, confirm the detached managed daemons are healthy,
-# then close the interactive health-monitor xterm so fresh.mjs can return. The
-# daemon xterm windows and the hidden supervisor keep running.
+# Run the same one-shot command twice. Each run must return while its managed
+# daemon windows and hidden supervisor remain alive.
 run_fresh() {
   log "running demo:managed:fresh ($1)"
-  rm -f /tmp/termhelm-fresh.log
-  pnpm run demo:managed:fresh > /tmp/termhelm-fresh.log 2>&1 &
-  local fresh_pid=$!
-
-  # Wait until fresh.mjs has performed the detached managed launch and opened
-  # the health-monitor terminal. On a replacement run this also waits for the
-  # predecessor session to be torn down, so the port health check below probes
-  # the new daemons rather than the ones from the previous run.
-  local launch_deadline=$((SECONDS + 90))
-  while [ $SECONDS -lt $launch_deadline ]; do
-    if grep -q 'launched the health monitor' /tmp/termhelm-fresh.log 2>/dev/null; then break; fi
-    if ! kill -0 "${fresh_pid}" 2>/dev/null; then
-      echo "demo:managed:fresh exited before launching the health monitor" >&2
-      cat /tmp/termhelm-fresh.log >&2 || true
-      return 1
-    fi
-    sleep 0.5
-  done
-  if ! grep -q 'launched the health monitor' /tmp/termhelm-fresh.log 2>/dev/null; then
-    echo "demo:managed:fresh never launched the health monitor" >&2
-    cat /tmp/termhelm-fresh.log >&2 || true
-    kill -TERM "${fresh_pid}" 2>/dev/null || true
-    wait "${fresh_pid}" 2>/dev/null || true
-    return 1
-  fi
-
-  if ! wait_for_daemons 60; then
-    echo "--- fresh.mjs output ---" >&2
-    cat /tmp/termhelm-fresh.log >&2 || true
-    kill -TERM "${fresh_pid}" 2>/dev/null || true
-    wait "${fresh_pid}" 2>/dev/null || true
-    return 1
-  fi
-  log "detached managed daemons are healthy; closing the health-monitor window"
-
-  # Close only the health-monitor window (matched by its xterm title) so the
-  # daemon windows and supervisor survive for the next replacement/kill step.
-  pkill -TERM -f 'termhelm-demo-health-monitor' 2>/dev/null || true
-
-  local wait_deadline=$((SECONDS + 30))
-  while [ $SECONDS -lt $wait_deadline ]; do
-    if ! kill -0 "${fresh_pid}" 2>/dev/null; then break; fi
-    sleep 0.5
-  done
-  if kill -0 "${fresh_pid}" 2>/dev/null; then
-    echo "demo:managed:fresh did not exit after the monitor window closed" >&2
-    echo "--- fresh.mjs output ---" >&2
-    cat /tmp/termhelm-fresh.log >&2 || true
-    kill -TERM "${fresh_pid}" 2>/dev/null || true
-    wait "${fresh_pid}" 2>/dev/null || true
-    return 1
-  fi
-
-  log "demo:managed:fresh ($1) completed"
-  cat /tmp/termhelm-fresh.log
-  return 0
+  timeout 120s pnpm run demo:managed:fresh
+  wait_for_daemons 60
+  log "demo:managed:fresh ($1) completed with healthy daemons"
 }
 
 run_fresh "initial launch"
