@@ -98,6 +98,8 @@ function verifyPackedArtifact() {
       'dist/platforms/linux-launcher-watch.js',
       'native/windows/termhelm-controller.ps1',
       'README.md',
+      'docs/DEVELOPMENT.md',
+      'docs/RECOVERY.md',
       'LICENSE',
       'package.json'
     ]) {

@@ -23,6 +23,7 @@
     "dist",
     "native/windows",
     "scripts/verify-windows-helpers.mjs",
+    "docs",
     "README.md",
     "LICENSE"
   ],
