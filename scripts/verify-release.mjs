@@ -96,6 +96,7 @@ function verifyPackedArtifact() {
       'dist/detached-supervisor.js',
       'dist/platforms/posix-sidecar.js',
       'dist/platforms/linux-launcher-watch.js',
+      'dist/platforms/windows-controller-launcher.js',
       'native/windows/termhelm-controller.ps1',
       'README.md',
       'docs/DEVELOPMENT.md',

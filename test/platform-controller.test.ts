@@ -408,12 +408,12 @@ describe('platform identity safety', () => {
     const windowsSource = readFileSync('src/platforms/windows.ts', 'utf8');
     expect(controllerSource).toContain('CreateJobObject');
     expect(controllerSource).toContain('AssignProcessToJobObject');
-    expect(controllerSource).toContain('CONTROLLER_WATCH_TIMEOUT_MS = 15_000');
+    expect(controllerSource).toContain('CONTROLLER_WATCH_TIMEOUT_MS = 15000');
     expect(controllerSource).toContain('pipe.Connect(CONTROLLER_WATCH_TIMEOUT_MS)');
     expect(controllerSource).toContain('acknowledgementTask.Wait(CONTROLLER_WATCH_TIMEOUT_MS)');
     expect(controllerSource).toContain('JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE');
     expect(controllerSource).toContain('TerminateJobObject');
-    expect(controllerSource).toContain('" /d /q /v:off /c "');
+    expect(controllerSource).toContain('" /d /q /v:off /s /c "');
     expect(controllerSource).not.toContain('/c call');
     expect(controllerSource).not.toContain('paths containing percent signs are unsupported');
     expect(controllerSource).not.toContain('taskkill');

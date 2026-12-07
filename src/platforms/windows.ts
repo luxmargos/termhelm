@@ -128,7 +128,7 @@ function resolveContainedPackageFile(
   }
 }
 
-function isWindowsPowerShellControllerFile(path: string): boolean {
+function isRegularFile(path: string): boolean {
   try {
     return statSync(path).isFile();
   } catch {
@@ -141,7 +141,7 @@ function resolveWindowsPowerShellControllerPath(
 ): string | null {
   if (options.powerShellScriptPath !== undefined) {
     return isAbsolute(options.powerShellScriptPath) &&
-      isWindowsPowerShellControllerFile(options.powerShellScriptPath)
+      isRegularFile(options.powerShellScriptPath)
       ? options.powerShellScriptPath
       : null;
   }
@@ -150,8 +150,18 @@ function resolveWindowsPowerShellControllerPath(
   return resolveContainedPackageFile(
     moduleDirectory,
     ['native', 'windows', WINDOWS_POWERSHELL_CONTROLLER_NAME],
-    isWindowsPowerShellControllerFile
+    isRegularFile
   );
+}
+
+function resolveWindowsControllerLauncherPath(): string {
+  const launcher = resolveContainedPackageFile(
+    dirname(fileURLToPath(import.meta.url)),
+    ['dist', 'platforms', 'windows-controller-launcher.js'],
+    isRegularFile
+  );
+  if (launcher === null) throw new Error('The bundled Windows controller launcher is missing. Build TermHelm before launch.');
+  return launcher;
 }
 
 function powerShellControllerPrefix(scriptPath: string): string[] {
@@ -379,6 +389,8 @@ export function launchWindowsTerminalController(
   }
 
   validateWindowsEnvironment(target.env);
+  // PowerShell's ACL check can create a stale inherited temp directory as it starts.
+  const controllerEnvironment = windowsControllerEnvironment();
   const control = createTerminalControlPaths({
     ...controllerOptions,
     stateDirectory: controllerOptions.stateDirectory ?? options.shutdownStateDirectory,
@@ -417,23 +429,23 @@ export function launchWindowsTerminalController(
       controlEndpoint: options.controlEndpoint ?? '',
       controlToken: options.authenticationToken ?? ''
     }, control);
+    const controllerArguments = powerShellWindowsControllerArguments(backend.scriptPath, payloadPath);
+    const requiresIndependentController = (options.supervisorPid ?? 0) > 0;
     const controllerProcess = spawn(
-      backend.executable,
-      powerShellWindowsControllerArguments(backend.scriptPath, payloadPath),
+      requiresIndependentController ? process.execPath : backend.executable,
+      requiresIndependentController
+        ? [resolveWindowsControllerLauncherPath(), backend.executable, ...controllerArguments]
+        : controllerArguments,
       {
-        // NOTE: do not use `detached: true` here. On Windows, a detached node
-        // spawn of a console-host PowerShell script can exit without running
-        // the script (~180ms no-op on this host), which silently drops the
-        // controller before it ever writes its ready marker. A plain (non-
-        // detached) child survives the launcher exiting on Windows, and the
-        // Job Object below owns the child process tree for the controller's
-        // lifetime; `unref()` decouples it from the Node event loop.
-        detached: false,
+        // A detached PowerShell process can exit before running the script.
+        // Detach the Node launcher only, so the managed controller can observe
+        // supervisor loss instead of being killed immediately by libuv's job.
+        detached: requiresIndependentController,
         stdio: ['ignore', 'ignore', diagnosticFd],
         windowsHide: true,
         // Target variables are applied only after Add-Type succeeds and just
         // before the owned child is created.
-        env: windowsControllerEnvironment()
+        env: controllerEnvironment
       }
     );
     let controller: WindowsTerminalControllerImpl | null = null;

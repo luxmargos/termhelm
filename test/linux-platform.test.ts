@@ -47,6 +47,7 @@ function executable(path: string): void {
 
 afterEach(() => {
   childProcess.spawn.mockReset();
+  vi.unstubAllEnvs();
   for (const directory of temporaryDirectories.splice(0)) {
     rmSync(directory, { recursive: true, force: true });
   }
@@ -74,7 +75,7 @@ describe('Linux terminal platform', () => {
     expect(resolveLinuxControllerShell({ PATH: second, SHELL: '/usr/bin/fish' })).toBeNull();
   });
 
-  it('builds exact argv from verified emulator capabilities and resolves the Debian alternative', () => {
+  it('builds exact argv from verified emulator capabilities', () => {
     const directory = temporaryDirectory();
     const target = { title: 'adapter title', cwd: directory, command: 'unused' };
     const shell = '/bin/bash';
@@ -118,9 +119,14 @@ describe('Linux terminal platform', () => {
       if (expectation.holdFlag === null) expect(launcher.capabilities?.holdOpen).toBe(false);
       else expect(launcher.capabilities?.holdOpen).toBe(true);
     }
+  });
 
+  it.skipIf(process.platform === 'win32')('resolves the Debian terminal alternative symlink', () => {
+    const directory = temporaryDirectory();
+    const xterm = join(directory, 'xterm');
     const alternative = join(directory, 'x-terminal-emulator');
-    symlinkSync(join(directory, 'xterm'), alternative);
+    executable(xterm);
+    symlinkSync(xterm, alternative);
     expect(linuxLauncherForExecutable(alternative)?.adapterId).toBe('xterm');
   });
 
@@ -133,6 +139,10 @@ describe('Linux terminal platform', () => {
   });
 
   it('passes only a private script path to the emulator and keeps secrets in mode-0600 payloads', () => {
+    const shellDirectory = temporaryDirectory();
+    const bash = join(shellDirectory, 'bash');
+    executable(bash);
+    vi.stubEnv('PATH', shellDirectory);
     const terminalChild = Object.assign(new EventEmitter(), {
       pid: 4321,
       unref: vi.fn()
@@ -152,11 +162,11 @@ describe('Linux terminal platform', () => {
       cwd: temporaryDirectory(),
       command: secretCommand,
       env: { TERMHELM_SECRET: secretValue }
-    }, launcher);
+    }, launcher, {}, { stateDirectory: join(temporaryDirectory(), 'state') });
     const controlDirectory = dirname(controller.readyPath);
 
     try {
-      expect(observedShell).toMatch(/(?:^|\/)bash$|(?:^|\/)zsh$/);
+      expect(observedShell).toBe(realpathSync(bash));
       expect(observedCommand).toMatch(/^\. '.+\.launch\.sh'$/);
       expect(observedCommand).not.toContain(secretCommand);
       expect(observedCommand).not.toContain(secretValue);
@@ -182,15 +192,17 @@ describe('Linux terminal platform', () => {
       const launchScriptName = readdirSync(controlDirectory).find(name => name.endsWith('.launch.sh'));
       expect(launchScriptName).toBeDefined();
       const launchScriptPath = join(controlDirectory, launchScriptName!);
-      expect(statSync(launchScriptPath).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') expect(statSync(launchScriptPath).mode & 0o777).toBe(0o600);
       const launchScript = readFileSync(launchScriptPath, 'utf8');
       expect(launchScript).not.toContain(secretCommand);
       expect(launchScript).not.toContain(secretValue);
 
       const payloadFiles = readdirSync(controlDirectory).filter(name => name.endsWith('.payload'));
       expect(payloadFiles).toHaveLength(3);
-      for (const name of payloadFiles) {
-        expect(statSync(join(controlDirectory, name)).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') {
+        for (const name of payloadFiles) {
+          expect(statSync(join(controlDirectory, name)).mode & 0o777).toBe(0o600);
+        }
       }
     } finally {
       terminalChild.emit('error', new Error('synthetic launcher failure'));

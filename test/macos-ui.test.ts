@@ -10,18 +10,23 @@ import {
 } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, isAbsolute, join } from 'node:path';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const childProcess = vi.hoisted(() => ({
   spawn: vi.fn(() => ({ pid: 4242, once: vi.fn(), unref: vi.fn() })),
   spawnSync: vi.fn()
 }));
 
-vi.mock('node:child_process', async importOriginal => ({
-  ...await importOriginal<typeof import('node:child_process')>(),
-  spawn: childProcess.spawn,
-  spawnSync: childProcess.spawnSync
-}));
+vi.mock('node:child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
+  return {
+    ...actual,
+    spawn: childProcess.spawn,
+    spawnSync: (...args: Parameters<typeof actual.spawnSync>) => args[0] === 'osascript'
+      ? childProcess.spawnSync(...args)
+      : actual.spawnSync(...args)
+  };
+});
 
 import { closeMacTerminalTab, launchMacTerminalController } from '../src/platforms/macos.js';
 import {
@@ -36,9 +41,23 @@ import {
 import { parsePosixSidecarPayload } from '../src/platforms/posix-sidecar.js';
 
 describe('mocked macOS Terminal UI cleanup', () => {
+  let localAppData: string | undefined;
+
   beforeEach(() => {
     childProcess.spawn.mockClear();
     childProcess.spawnSync.mockReset();
+    if (process.platform === 'win32') {
+      localAppData = mkdtempSync(join(tmpdir(), 'termhelm-macos-local-'));
+      vi.stubEnv('LOCALAPPDATA', localAppData);
+    }
+  });
+
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    if (localAppData) {
+      rmSync(localAppData, { recursive: true, force: true });
+      localAppData = undefined;
+    }
   });
 
   it('fails closed instead of falling back to a shared Darwin temp directory', () => {
@@ -135,7 +154,7 @@ describe('mocked macOS Terminal UI cleanup', () => {
         idleTimeoutMs: 3210
       });
       expect(existsSync(payload.watcherTokenPath)).toBe(true);
-      expect(statSync(payload.watcherTokenPath).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') expect(statSync(payload.watcherTokenPath).mode & 0o777).toBe(0o600);
       expect(options).toEqual({ detached: true, stdio: 'ignore' });
       expect(JSON.stringify(payload)).not.toContain('auto close');
     } finally {
@@ -274,14 +293,15 @@ describe('mocked macOS Terminal UI cleanup', () => {
       expect(automationEnvironment.TEMP).toBeUndefined();
       const doScript = (args as string[]).find(argument => argument.startsWith('set targetTab to do script '));
       expect(doScript).toBeDefined();
-      expect(doScript).toBe(`set targetTab to do script "/bin/bash '${launchScriptPath}'"`);
+      const scriptLiteralPath = launchScriptPath.replaceAll('\\', '\\\\').replaceAll('"', '\\"');
+      expect(doScript).toBe(`set targetTab to do script "/bin/bash '${scriptLiteralPath}'"`);
       expect(doScript).not.toMatch(/[\r\n]/);
       expect(doScript).not.toContain('termhelm_runner_');
       expect(doScript).not.toContain('managed-command-sentinel');
       expect(doScript).not.toContain('TERMHELM_SECRET_SENTINEL');
 
       expect(existsSync(launchScriptPath)).toBe(true);
-      expect(statSync(launchScriptPath).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') expect(statSync(launchScriptPath).mode & 0o777).toBe(0o600);
       const launchScript = readFileSync(launchScriptPath, 'utf8');
       expect(launchScript.startsWith(`/bin/rm -f '${launchScriptPath}'\n`)).toBe(true);
       expect(launchScript).toContain(`termhelm_runner_${controller.id.replace(/-/g, '_')}`);
@@ -304,8 +324,10 @@ describe('mocked macOS Terminal UI cleanup', () => {
         TERMHELM_SECRET_SENTINEL: 'private-value',
         TMPDIR: '/explicit-target-temp'
       });
-      for (const name of payloadFiles) {
-        expect(statSync(join(controlDirectory, name)).mode & 0o777).toBe(0o600);
+      if (process.platform !== 'win32') {
+        for (const name of payloadFiles) {
+          expect(statSync(join(controlDirectory, name)).mode & 0o777).toBe(0o600);
+        }
       }
     } finally {
       rmSync(controlDirectory, { recursive: true, force: true });

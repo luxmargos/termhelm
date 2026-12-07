@@ -84,7 +84,10 @@ describe('managed terminal registry', () => {
 
   it('creates private runtime directories and hash-only registry paths', () => {
     const defaultRoot = managedTerminalRuntimeDirectory();
-    expect(dirname(defaultRoot)).toBe(resolve(typeof process.getuid === 'function' ? '/tmp' : tmpdir()));
+    const expectedParent = process.platform === 'win32'
+      ? resolve(process.env.LOCALAPPDATA!, 'TermHelm')
+      : resolve(typeof process.getuid === 'function' ? '/tmp' : tmpdir());
+    expect(dirname(defaultRoot)).toBe(expectedParent);
 
     const root = ensureManagedTerminalRuntimeDirectory(storage);
     expect(root).toBe(managedTerminalRuntimeDirectory(storage));
@@ -162,9 +165,11 @@ foreach ($path in $paths) {
     const script = String.raw`
 $ErrorActionPreference = 'Stop'
 $path = [Environment]::GetEnvironmentVariable('TERMHELM_TEST_ACL_PATH')
-$acl = Get-Acl -LiteralPath $path
+$access = [Security.AccessControl.AccessControlSections]::Access
+$acl = [IO.Directory]::GetAccessControl($path, $access)
 $acl.SetAccessRuleProtection($false, $true)
-Set-Acl -LiteralPath $path -AclObject $acl
+[IO.Directory]::SetAccessControl($path, $acl)
+if ([IO.Directory]::GetAccessControl($path, $access).AreAccessRulesProtected) { throw 'DACL inheritance is still disabled' }
 `;
     const result = spawnSync(powershell, [
       '-NoLogo', '-NoProfile', '-NonInteractive',

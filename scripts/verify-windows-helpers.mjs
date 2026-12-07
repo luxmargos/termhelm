@@ -42,7 +42,7 @@ async function validatePowerShellController() {
     'EntryPoint = "SetEnvironmentVariableW"',
     'ExactSpelling = true',
     'CreateJobObject',
-    '" /d /q /v:off /c "'
+    '" /d /q /v:off /s /c "'
   ];
   if (requiredSourceFragments.some(fragment => !source.includes(fragment))) {
     throw new Error(`Invalid Windows PowerShell controller: ${powerShellControllerRelativePath}`);

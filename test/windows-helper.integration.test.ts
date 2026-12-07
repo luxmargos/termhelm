@@ -11,6 +11,7 @@ import {
 import { launchDetachedManagedTerminalWindowsWithHooks } from '../src/detached.js';
 import { startManagedTerminalWindows } from '../src/managed.js';
 import { launchWindowsTerminalController } from '../src/platforms/windows.js';
+import { windowsCmdQuote } from '../src/shell.js';
 
 const temporaryDirectories: string[] = [];
 const unrelatedProcesses: ChildProcess[] = [];
@@ -35,22 +36,34 @@ function windowsQuote(value: string): string {
   return `"${value}"`;
 }
 
-function treeScript(directory: string, ignoreBreak: boolean): string {
-  const scriptPath = join(directory, ignoreBreak ? 'forced-tree.cjs' : 'graceful-tree.cjs');
-  const startedPath = join(directory, ignoreBreak ? 'forced-started.txt' : 'graceful-started.txt');
-  const stoppedPath = join(directory, 'graceful-signals.txt');
+function forcedTreeScript(directory: string): string {
+  const scriptPath = join(directory, 'forced-tree.cjs');
+  const startedPath = join(directory, 'forced-started.txt');
   writeFileSync(scriptPath, [
     "const { appendFileSync } = require('node:fs');",
     "const { spawn } = require('node:child_process');",
     'const level = Number(process.argv[2] || 0);',
+    "process.on('SIGBREAK', () => {});",
     `appendFileSync(${JSON.stringify(startedPath)}, level + '\\n');`,
-    ignoreBreak
-      ? "process.on('SIGBREAK', () => {});"
-      : `process.on('SIGBREAK', () => { appendFileSync(${JSON.stringify(stoppedPath)}, level + '\\n'); process.exit(0); });`,
-    `if (level < 2) spawn(process.execPath, [${JSON.stringify(scriptPath)}, String(level + 1)], { stdio: 'ignore', windowsHide: true });`,
+    `if (level < 2) spawn(process.execPath, [${JSON.stringify(scriptPath)}, String(level + 1)], { stdio: 'ignore' });`,
     'setInterval(() => {}, 1000);'
   ].join('\r\n'));
   return scriptPath;
+}
+
+function gracefulShutdownLines(stoppedPathExpression: string): string[] {
+  // Wait for the child's handler before Node's own Job Object closes on parent exit.
+  return [
+    'let child;',
+    "process.once('SIGBREAK', () => {",
+    `  appendFileSync(${stoppedPathExpression}, level + '\\n');`,
+    '  if (child && child.exitCode === null && child.signalCode === null) {',
+    "    child.once('exit', () => process.exit(0));",
+    '  } else {',
+    '    process.exit(0);',
+    '  }',
+    '});'
+  ];
 }
 
 function payloadTreeScript(directory: string): string {
@@ -62,10 +75,10 @@ function payloadTreeScript(directory: string): string {
     "const { appendFileSync } = require('node:fs');",
     "const { spawn } = require('node:child_process');",
     'const level = Number(process.argv[2] || 0);',
+    ...gracefulShutdownLines(JSON.stringify(stoppedPath)),
     `appendFileSync(${JSON.stringify(startedPath)}, level + '\\n');`,
     `appendFileSync(${JSON.stringify(valuesPath)}, JSON.stringify({ level, value: process.env.TERMHELM_PAYLOAD_TEST, emptyPresent: Object.prototype.hasOwnProperty.call(process.env, 'TERMHELM_EMPTY_TEST'), emptyValue: process.env.TERMHELM_EMPTY_TEST }) + '\\n');`,
-    `process.on('SIGBREAK', () => { appendFileSync(${JSON.stringify(stoppedPath)}, level + '\\n'); process.exit(0); });`,
-    `if (level < 2) spawn(process.execPath, [${JSON.stringify(scriptPath)}, String(level + 1)], { stdio: 'ignore', windowsHide: true });`,
+    `if (level < 2) child = spawn(process.execPath, [${JSON.stringify(scriptPath)}, String(level + 1)], { stdio: 'ignore' });`,
     'setInterval(() => {}, 1000);'
   ].join('\r\n'));
   return scriptPath;
@@ -100,13 +113,13 @@ function replacementTreeScript(directory: string): string {
     'const level = Number(process.argv[4] || 0);',
     'const requestedPort = Number(process.argv[5] || 0);',
     "const marker = name => path.join(directory, generation + '-' + name + '.txt');",
-    "appendFileSync(marker('started'), level + '\\n');",
-    "process.on('SIGBREAK', () => { appendFileSync(marker('stopped'), level + '\\n'); process.exit(0); });",
+    ...gracefulShutdownLines("marker('stopped')"),
     'let childrenStarted = false;',
     'function startChildren() {',
     '  if (childrenStarted) return;',
     '  childrenStarted = true;',
-    `  if (level < 2) spawn(process.execPath, [${JSON.stringify(scriptPath)}, directory, generation, String(level + 1), String(requestedPort)], { stdio: 'ignore', windowsHide: true });`,
+    "  appendFileSync(marker('started'), level + '\\n');",
+    `  if (level < 2) child = spawn(process.execPath, [${JSON.stringify(scriptPath)}, directory, generation, String(level + 1), String(requestedPort)], { stdio: 'ignore' });`,
     '  setInterval(() => {}, 1000);',
     '}',
     'if (level !== 0) {',
@@ -382,7 +395,7 @@ describe.skipIf(process.platform !== 'win32')('PowerShell Windows Job Object con
         const controller = launchWindowsTerminalController({
           title: '유니코드 표시 제목',
           cwd: directory,
-          command: `${windowsQuote(process.execPath)} ${windowsQuote(commandScriptPath)}`,
+          command: `${windowsCmdQuote(process.execPath)} ${windowsCmdQuote(commandScriptPath)}`,
           env: { TERMHELM_UNICODE_VALUE: expected },
           exitMessage: '완료 ✓'
         }, {
@@ -407,7 +420,7 @@ describe.skipIf(process.platform !== 'win32')('PowerShell Windows Job Object con
       `force-terminates an ignoring tree with ${backend.name} while preserving an unrelated process`,
       () => {
         const directory = temporaryDirectory();
-        const commandScriptPath = treeScript(directory, true);
+        const commandScriptPath = forcedTreeScript(directory);
         const startedPath = join(directory, 'forced-started.txt');
         const unrelated = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
           stdio: 'ignore',

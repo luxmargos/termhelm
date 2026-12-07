@@ -1,4 +1,3 @@
-#!/usr/bin/env node
 import { launchDetachedManagedTerminalWindows } from '../../dist/index.js';
 import { checkDemoHealth } from './health.mjs';
 import {

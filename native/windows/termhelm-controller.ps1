@@ -103,6 +103,7 @@ namespace TerminalWindows
         private const uint STARTF_USESHOWWINDOW = 0x00000001;
         private const short SW_HIDE = 0;
         private const short SW_SHOWNORMAL = 1;
+        private const uint PROCESS_QUERY_LIMITED_INFORMATION = 0x1000;
         private const uint SYNCHRONIZE = 0x00100000;
         private const uint WAIT_OBJECT_0 = 0x00000000;
         private const uint WAIT_TIMEOUT = 0x00000102;
@@ -110,10 +111,12 @@ namespace TerminalWindows
         private const uint CTRL_BREAK_EVENT = 1;
         private const uint JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000;
         private const int JobObjectBasicAccountingInformation = 1;
+        private const int JobObjectBasicProcessIdList = 3;
         private const int JobObjectExtendedLimitInformation = 9;
+        private const int ERROR_MORE_DATA = 234;
         private const uint MOVEFILE_REPLACE_EXISTING = 0x00000001;
         private const uint MOVEFILE_WRITE_THROUGH = 0x00000008;
-        private const int CONTROLLER_WATCH_TIMEOUT_MS = 15_000;
+        private const int CONTROLLER_WATCH_TIMEOUT_MS = 15000;
         private const int STD_INPUT_HANDLE = -10;
         private const int STD_OUTPUT_HANDLE = -11;
         private const uint ENABLE_VIRTUAL_TERMINAL_INPUT = 0x0200;
@@ -232,6 +235,31 @@ namespace TerminalWindows
             int informationLength,
             IntPtr returnLength);
 
+        // A complete list of at most two PIDs is enough to prove that only
+        // the wrapper shell and its console host remain.
+        [StructLayout(LayoutKind.Sequential)]
+        private struct JobShellProcessList
+        {
+            public uint AssignedCount;
+            public uint ProcessCount;
+            public UIntPtr FirstProcessId;
+            public UIntPtr SecondProcessId;
+        }
+
+        [DllImport("kernel32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryInformationJobObject(
+            IntPtr job,
+            int informationClass,
+            out JobShellProcessList information,
+            int informationLength,
+            IntPtr returnLength);
+
+        [DllImport("kernel32.dll", CharSet = CharSet.Unicode, ExactSpelling = true, SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool QueryFullProcessImageNameW(
+            IntPtr process, uint flags, StringBuilder executablePath, ref uint pathLength);
+
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool AssignProcessToJobObject(IntPtr job, IntPtr process);
@@ -314,6 +342,7 @@ namespace TerminalWindows
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
         private static extern bool SetConsoleMode(IntPtr handle, uint mode);
+
 
         [DllImport("kernel32.dll", SetLastError = true)]
         [return: MarshalAs(UnmanagedType.Bool)]
@@ -672,10 +701,51 @@ namespace TerminalWindows
             }
         }
 
+        private static bool IsSystemConsoleHost(ulong processId)
+        {
+            if (processId == 0 || processId > UInt32.MaxValue) return false;
+            IntPtr process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, (uint)processId);
+            if (process == IntPtr.Zero) return false;
+            try
+            {
+                StringBuilder executablePath = new StringBuilder(512);
+                uint pathLength = (uint)executablePath.Capacity;
+                return QueryFullProcessImageNameW(process, 0, executablePath, ref pathLength) &&
+                    String.Equals(executablePath.ToString(), Path.Combine(Environment.SystemDirectory, "conhost.exe"),
+                        StringComparison.OrdinalIgnoreCase);
+            }
+            finally
+            {
+                Close(ref process);
+            }
+        }
+
+        private static bool? HasJobApplicationProcesses(IntPtr job, uint shellPid)
+        {
+            JobShellProcessList processes;
+            if (!QueryInformationJobObject(
+                    job,
+                    JobObjectBasicProcessIdList,
+                    out processes,
+                    Marshal.SizeOf(typeof(JobShellProcessList)),
+                    IntPtr.Zero))
+            {
+                return Marshal.GetLastWin32Error() == ERROR_MORE_DATA ? true : (bool?)null;
+            }
+
+            ulong firstPid = processes.FirstProcessId.ToUInt64();
+            ulong secondPid = processes.SecondProcessId.ToUInt64();
+            return processes.AssignedCount > processes.ProcessCount ||
+                (processes.ProcessCount >= 1 && firstPid != shellPid && !IsSystemConsoleHost(firstPid)) ||
+                (processes.ProcessCount >= 2 && secondPid != shellPid && !IsSystemConsoleHost(secondPid));
+        }
+
         private static bool WaitForJobEmptyUntil(
             IntPtr job,
             long graceMs,
-            string shutdownRequestFile)
+            string shutdownRequestFile,
+            PROCESS_INFORMATION child,
+            bool finishWrapperAfterApplications)
         {
             long fallbackForceAt = graceMs < 0
                 ? -1L
@@ -690,6 +760,15 @@ namespace TerminalWindows
                 if (forceAt >= 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= forceAt)
                 {
                     return false;
+                }
+                // Ctrl+Break can leave cmd.exe waiting at its batch-abort prompt
+                // after the applications have exited. Reap only our wrapper and
+                // still wait for the Job (including the console host) to empty.
+                if (finishWrapperAfterApplications &&
+                    HasJobApplicationProcesses(job, child.dwProcessId) == false &&
+                    (WaitForSingleObject(child.hProcess, 0) == WAIT_OBJECT_0 || TerminateProcess(child.hProcess, 0)))
+                {
+                    finishWrapperAfterApplications = false;
                 }
                 Thread.Sleep(50);
             }
@@ -778,10 +857,11 @@ namespace TerminalWindows
             }
         }
 
-        private static void TrySendCtrlBreak()
+        private static bool TrySendCtrlBreak()
         {
-            GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0);
+            bool sent = GenerateConsoleCtrlEvent(CTRL_BREAK_EVENT, 0);
             Thread.Sleep(50);
+            return sent;
         }
 
         private static bool SupervisorExited(IntPtr supervisor)
@@ -1166,10 +1246,13 @@ namespace TerminalWindows
                 startup.dwFlags = STARTF_USESHOWWINDOW;
                 startup.wShowWindow = SW_SHOWNORMAL;
                 PROCESS_INFORMATION child;
+                // Switch the target console to UTF-8 before cmd.exe reads the batch file.
+                // Changing code page inside the batch file can garble its buffered contents.
+                string codePageCommand = QuoteCreateProcessArgument(Path.Combine(Environment.SystemDirectory, "chcp.com"));
                 StringBuilder commandLine = new StringBuilder(
                     QuoteCreateProcessArgument(comspec) +
-                    " /d /q /v:off /c " +
-                    "\"%TERMHELM_COMMAND_FILE%\"");
+                    " /d /q /v:off /s /c " +
+                    "\"" + codePageCommand + " 65001 >nul & \"%TERMHELM_COMMAND_FILE%\"\"");
                 // Detach from any inherited ConPTY pseudo-console, then allocate
                 // a real Win32 console. On Windows 11, CREATE_NEW_CONSOLE
                 // from a ConPTY-attached process creates an invisible
@@ -1278,20 +1361,28 @@ namespace TerminalWindows
                     // Re-attach to the child's console to deliver a graceful
                     // Ctrl+Break. If the child already exited, its console is
                     // gone and we skip straight to forced termination below.
+                    bool finishWrapperAfterApplications = false;
                     if (WaitForSingleObject(childProcess, 0) == WAIT_TIMEOUT)
                     {
                         try
                         {
                             AttachManagedConsole(child.dwProcessId);
-                            TrySendCtrlBreak();
-                            FreeConsole();
+                            try
+                            {
+                                bool hasApplications = HasJobApplicationProcesses(job, child.dwProcessId) == true;
+                                finishWrapperAfterApplications = TrySendCtrlBreak() && hasApplications;
+                            }
+                            finally
+                            {
+                                FreeConsole();
+                            }
                         }
                         catch
                         {
                             // Child console already torn down; fall through.
                         }
                     }
-                    if (!WaitForJobEmptyUntil(job, graceMs, shutdownRequestFile))
+                    if (!WaitForJobEmptyUntil(job, graceMs, shutdownRequestFile, child, finishWrapperAfterApplications))
                     {
                         WriteStateMarker(
                             forcedFile,
