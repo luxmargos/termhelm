@@ -1,5 +1,5 @@
 import { randomUUID } from 'node:crypto';
-import { rmSync, writeFileSync } from 'node:fs';
+import { existsSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   validateManagedTerminalLabel,
@@ -72,11 +72,32 @@ import type {
   TerminalUiCloseResult
 } from './types.js';
 
-export const DEFAULT_MANAGED_SHUTDOWN_DELAY_MS = 2_500;
+export const DEFAULT_MANAGED_SHUTDOWN_DELAY_MS = 5_000;
 export const DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS = 6_000;
-export const DEFAULT_MANAGED_REPLACE_EXTRA_TIMEOUT_MS = 3_000;
+export const DEFAULT_MANAGED_STOP_EXTRA_TIMEOUT_MS = 3_000;
+export const DEFAULT_MANAGED_REPLACEMENT_HEADROOM_MS = 10_000;
 
 const MARKER_POLL_INTERVAL_MS = 50;
+
+function timeoutToMilliseconds(value: number | null): number {
+  return value === null ? Number.POSITIVE_INFINITY : value;
+}
+
+function derivedOperationTimeout(
+  shutdownDelayMs: number | null,
+  closeWaitTimeoutMs: number,
+  headroomMs = DEFAULT_MANAGED_STOP_EXTRA_TIMEOUT_MS
+): number {
+  return shutdownDelayMs === null
+    ? Number.POSITIVE_INFINITY
+    : shutdownDelayMs + closeWaitTimeoutMs + headroomMs;
+}
+
+function shorterShutdownDelay(left: number | null, right: number | null): number | null {
+  if (left === null) return right;
+  if (right === null) return left;
+  return Math.min(left, right);
+}
 
 type ManagedSessionState = 'starting' | 'ready' | 'stopping' | 'stopped' | 'failed';
 
@@ -194,6 +215,41 @@ function sessionTerminationConfirmed(record: ManagedSessionRecordV2): boolean {
   return record.targets.every(target => targetTerminationConfirmed(record, target.id));
 }
 
+function terminationBlockerDetails(record: ManagedSessionRecordV2): string {
+  const details: string[] = [];
+  for (const target of record.targets) {
+    const path = `${managedTargetMarkerPath(record.sessionId, target.id, 'stopped')}.termination-blocked.json`;
+    if (!existsSync(path)) continue;
+    try {
+      const value = JSON.parse(readFileSync(path, 'utf8')) as {
+        inspectionFailed?: unknown;
+        processes?: unknown;
+      };
+      if (typeof value.inspectionFailed !== 'boolean' || !Array.isArray(value.processes)) {
+        throw new Error('invalid process list');
+      }
+      const processes = value.processes.slice(0, 20).map(process => {
+        if (
+          typeof process !== 'object' || process === null ||
+          !Number.isSafeInteger((process as { pid?: unknown }).pid) ||
+          !Number.isSafeInteger((process as { processGroupId?: unknown }).processGroupId) ||
+          typeof (process as { command?: unknown }).command !== 'string'
+        ) throw new Error('invalid process entry');
+        const entry = process as { pid: number; processGroupId: number; command: string };
+        return `pid ${entry.pid} (pgid ${entry.processGroupId}, ${entry.command})`;
+      });
+      details.push(
+        value.inspectionFailed === true
+          ? `target ${target.id} could not verify escaped descendants`
+          : `target ${target.id} still has ${processes.join(', ')}`
+      );
+    } catch {
+      details.push(`target ${target.id} has an unreadable termination-blocked diagnostic`);
+    }
+  }
+  return details.length === 0 ? '' : ` Termination blockers: ${details.join('; ')}.`;
+}
+
 function recordsMatch(left: ManagedSessionRecordV2, right: ManagedSessionRecordV2): boolean {
   return left.version === right.version
     && left.registryKey === right.registryKey
@@ -218,10 +274,18 @@ function recordsMatch(left: ManagedSessionRecordV2, right: ManagedSessionRecordV
 async function waitForSessionTermination(
   identity: ManagedLabelIdentity,
   record: ManagedSessionRecordV2,
-  deadline: number
+  deadline: number,
+  contenderGeneration: string
 ): Promise<boolean> {
   while (true) {
     if (sessionTerminationConfirmed(record)) return true;
+    if (readManagedLaunchIntents(identity).some(
+      intent => BigInt(intent.generation) > BigInt(contenderGeneration)
+    )) {
+      throw new Error(
+        `Managed terminal operation for label ${JSON.stringify(identity.label)} was superseded by a newer request.`
+      );
+    }
     const currentRecord = readManagedSessionRecord(identity);
     if (currentRecord !== null && !recordsMatch(currentRecord, record)) {
       throw new Error(
@@ -259,6 +323,7 @@ const ABANDONED_PREDECESSOR_PROBE_TIMEOUT_MS = 1_000;
  * ownership authority; PID reuse is the same accepted risk as `reset`.
  */
 async function predecessorSessionIsAbandoned(record: ManagedSessionRecordV2): Promise<boolean> {
+  if (terminationBlockerDetails(record) !== '') return false;
   // A live supervisor serving its control endpoint is not abandoned.
   if (await probeManagedControlEndpoint(record.controlEndpoint, ABANDONED_PREDECESSOR_PROBE_TIMEOUT_MS)) {
     return false;
@@ -310,7 +375,8 @@ async function stopExistingSession(
   deadline: number,
   contenderGeneration: string,
   reason: ManagedTerminalCloseReason,
-  action: string
+  action: string,
+  shutdownDelayMs: number | null | undefined
 ): Promise<ManagedSessionRecordV2 | null> {
   const legacy = inspectLegacySupervisorRecord(identity.label);
   if (legacy.status === 'migration-required') throw migrationError(identity, legacy.reason);
@@ -335,7 +401,6 @@ async function stopExistingSession(
     );
   }
 
-  const recoveryAlreadyConfirmed = sessionTerminationConfirmed(record);
   const remaining = remainingTime(deadline);
   if (remaining === 0) {
     throw new Error(
@@ -350,7 +415,11 @@ async function stopExistingSession(
       authenticationToken: record.authenticationToken,
       requestId: randomUUID(),
       reason,
-      timeoutMs: recoveryAlreadyConfirmed ? Math.min(1_000, remaining) : remaining
+      ...(shutdownDelayMs === undefined ? {} : { shutdownDelayMs }),
+      // Bound the acknowledgement wait so an infinite shutdown can release
+      // the label lock when a newer request arrives with a finite deadline.
+      // The authenticated server continues the stop after this client closes.
+      timeoutMs: Math.min(1_000, remaining)
     });
   } catch (error) {
     // If the predecessor's control endpoint is unreachable, decide quickly
@@ -371,11 +440,12 @@ async function stopExistingSession(
     // endpoint is temporarily gone). Wait for authoritative termination
     // markers from its controllers, and keep the fail-closed refusal if they
     // never arrive — never launch over a predecessor that might still run.
-    const confirmed = await waitForSessionTermination(identity, record, deadline);
+    const confirmed = await waitForSessionTermination(identity, record, deadline, contenderGeneration);
     if (!confirmed) {
       throw new Error(
         `Could not authenticate and confirm shutdown of the managed process tree for label ` +
         `${JSON.stringify(identity.label)}. Refusing to ${action}. ${errorMessage(error)}` +
+        terminationBlockerDetails(record) +
         ` The predecessor supervisor may still be running; use 'termhelm kill --label ${identity.label}'` +
         ` to stop it, or 'termhelm reset --label ${identity.label} --force' only if you are certain it is dead.`,
         { cause: error }
@@ -391,11 +461,11 @@ async function stopExistingSession(
     );
   }
   if (!sessionTerminationConfirmed(record)) {
-    const confirmed = await waitForSessionTermination(identity, record, deadline);
+    const confirmed = await waitForSessionTermination(identity, record, deadline, contenderGeneration);
     if (!confirmed) {
       throw new Error(
         `The managed process tree for label ${JSON.stringify(identity.label)} did not acknowledge termination. ` +
-        `Refusing to ${action}.`
+        `Refusing to ${action}.` + terminationBlockerDetails(record)
       );
     }
   }
@@ -420,12 +490,23 @@ export async function killManagedTerminalWindows(
   if (typeof options !== 'object' || options === null || Array.isArray(options)) {
     throw new Error('Managed terminal kill options must be an object.');
   }
-  const timeoutMs = options.timeoutMs
-    ?? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS
-      + DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS
-      + DEFAULT_MANAGED_REPLACE_EXTRA_TIMEOUT_MS;
-  if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
-    throw new Error('Managed terminal kill options.timeoutMs must be an integer from 0 through 2147483647.');
+  const shutdownDelayMs = options.shutdownDelayMs;
+  if (shutdownDelayMs !== undefined && shutdownDelayMs !== null && (
+    !Number.isSafeInteger(shutdownDelayMs) || shutdownDelayMs < 0 || shutdownDelayMs > 0x7fff_ffff
+  )) {
+    throw new Error('Managed terminal kill options.shutdownDelayMs must be an integer from 0 through 2147483647, or null for infinite waiting.');
+  }
+  const requestedTimeoutMs = options.timeoutMs === undefined
+    ? derivedOperationTimeout(
+      shutdownDelayMs === undefined ? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS : shutdownDelayMs,
+      DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS
+    )
+    : timeoutToMilliseconds(options.timeoutMs);
+  if (
+    requestedTimeoutMs !== Number.POSITIVE_INFINITY &&
+    (!Number.isSafeInteger(requestedTimeoutMs) || requestedTimeoutMs < 0 || requestedTimeoutMs > 0x7fff_ffff)
+  ) {
+    throw new Error('Managed terminal kill options.timeoutMs must be an integer from 0 through 2147483647, or null for infinite waiting.');
   }
 
   const validatedOptions = validateManagedTerminalLaunchOptions({
@@ -436,9 +517,9 @@ export async function killManagedTerminalWindows(
   const operationId = randomUUID();
   const generation = createManagedLaunchGeneration();
   const intent = registerManagedLaunchIntent(identity, operationId, generation);
-  const deadline = Date.now() + timeoutMs;
+  const deadline = Date.now() + requestedTimeoutMs;
 
-  return await withManagedLabelLocks([identity], timeoutMs, async () => {
+  return await withManagedLabelLocks([identity], requestedTimeoutMs, async () => {
     assertManagedLaunchIntentIsLatest(identity, intent);
     removeSupersededManagedLaunchIntents(identity, intent);
     const record = await stopExistingSession(
@@ -446,7 +527,8 @@ export async function killManagedTerminalWindows(
       deadline,
       intent.generation,
       'closed',
-      'complete the kill request'
+      'complete the kill request',
+      shutdownDelayMs
     );
     return record === null
       ? { status: 'not-found', label: identity.label }
@@ -480,7 +562,7 @@ export async function resetManagedTerminalWindows(
   const timeoutMs = options.timeoutMs
     ?? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS
       + DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS
-      + DEFAULT_MANAGED_REPLACE_EXTRA_TIMEOUT_MS;
+      + DEFAULT_MANAGED_STOP_EXTRA_TIMEOUT_MS;
   if (!Number.isSafeInteger(timeoutMs) || timeoutMs < 0 || timeoutMs > 0x7fff_ffff) {
     throw new Error('Managed terminal reset options.timeoutMs must be an integer from 0 through 2147483647.');
   }
@@ -551,7 +633,7 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
   private readonly ownership: TargetOwnership[];
   private readonly sessionDirectory: string;
   private readonly supervisorToken: string;
-  private readonly shutdownDelayMs: number;
+  private readonly shutdownDelayMs: number | null;
   private readonly closeWaitTimeoutMs: number;
   private readonly replaceTimeoutMs: number;
   private readonly initialization: Promise<void>;
@@ -566,6 +648,7 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
   private infrastructureCleanup: Promise<void> | null = null;
   private initializationError: unknown;
   private requestedStopReason: ManagedTerminalCloseReason | null = null;
+  private requestedShutdownDelayMs: number | null;
   private readonly lifecycleWarnings: string[] = [];
   private readonly controllerStates = new Map<string, 'ready' | 'stopping' | 'stopped'>();
   private readonly processExitHandler: () => void;
@@ -574,10 +657,19 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
     this.options = options;
     this.targets = targets;
     this.id = randomUUID();
-    this.shutdownDelayMs = options.shutdownDelayMs ?? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS;
+    this.shutdownDelayMs = options.shutdownDelayMs === undefined
+      ? DEFAULT_MANAGED_SHUTDOWN_DELAY_MS
+      : options.shutdownDelayMs;
     this.closeWaitTimeoutMs = options.closeWaitTimeoutMs ?? DEFAULT_MANAGED_CLOSE_WAIT_TIMEOUT_MS;
-    this.replaceTimeoutMs = options.replaceTimeoutMs
-      ?? this.shutdownDelayMs + this.closeWaitTimeoutMs + DEFAULT_MANAGED_REPLACE_EXTRA_TIMEOUT_MS;
+    this.replaceTimeoutMs = options.replaceTimeoutMs === null
+      ? Number.POSITIVE_INFINITY
+      : options.replaceTimeoutMs
+        ?? derivedOperationTimeout(
+          this.shutdownDelayMs,
+          this.closeWaitTimeoutMs,
+          DEFAULT_MANAGED_REPLACEMENT_HEADROOM_MS
+        );
+    this.requestedShutdownDelayMs = this.shutdownDelayMs;
     this.currentIdentity = resolveManagedLabelIdentity(options.label, options.labelScope);
     this.label = this.currentIdentity.label;
     const identities = [
@@ -656,10 +748,17 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
     return this.stop('closed');
   }
 
-  stop(reason: ManagedTerminalCloseReason): Promise<ManagedTerminalCloseResult> {
+  stop(
+    reason: ManagedTerminalCloseReason,
+    shutdownDelayMs: number | null = this.shutdownDelayMs
+  ): Promise<ManagedTerminalCloseResult> {
     if (this.closedResult) return Promise.resolve(this.closedResult);
     this.requestedStopReason ??= reason;
-    if (this.stopOperation) return this.stopOperation;
+    this.requestedShutdownDelayMs = shorterShutdownDelay(this.requestedShutdownDelayMs, shutdownDelayMs);
+    if (this.stopOperation) {
+      this.requestOwnedTargetShutdowns(this.requestedShutdownDelayMs);
+      return this.stopOperation;
+    }
     const operation = this.stopAfterInitialization(reason).catch(error => {
       this.stopOperation = null;
       throw error;
@@ -692,7 +791,8 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
               deadline,
               this.launchIntents.get(identity.key)!.generation,
               'replaced',
-              'launch a replacement'
+              'launch a replacement',
+              this.options.shutdownDelayMs
             );
             this.assertLatestLaunchIntents();
             if (this.requestedStopReason) {
@@ -716,7 +816,7 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
           this.controlServer = await openManagedControlServer({
             endpoint: this.record.controlEndpoint,
             authenticationToken: this.record.authenticationToken,
-            onStop: async reason => await this.stop(reason),
+            onStop: async (reason, shutdownDelayMs) => await this.stop(reason, shutdownDelayMs),
             sessionId: this.id,
             controllerTargetIds: this.record.targets.map(target => target.id),
             onControllerState: (targetId, state) => {
@@ -833,8 +933,8 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
   }
 
   private async rollbackLaunch(launchError: unknown): Promise<void> {
-    const requestErrors = this.requestOwnedTargetShutdowns();
-    const deadline = Date.now() + this.shutdownDelayMs + this.closeWaitTimeoutMs;
+    const requestErrors = this.requestOwnedTargetShutdowns(this.requestedShutdownDelayMs);
+    const deadline = Date.now() + timeoutToMilliseconds(this.requestedShutdownDelayMs) + this.closeWaitTimeoutMs;
     let confirmed = false;
     try {
       confirmed = await this.waitForOwnedTargets(deadline);
@@ -855,9 +955,9 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
     if (this.closedResult) return this.closedResult;
     this.state = 'stopping';
 
-    const requestErrors = this.requestOwnedTargetShutdowns();
+    const requestErrors = this.requestOwnedTargetShutdowns(this.requestedShutdownDelayMs);
 
-    const deadline = Date.now() + this.shutdownDelayMs + this.closeWaitTimeoutMs;
+    const deadline = Date.now() + timeoutToMilliseconds(this.requestedShutdownDelayMs) + this.closeWaitTimeoutMs;
     let confirmed = false;
     try {
       confirmed = await this.waitForOwnedTargets(deadline);
@@ -869,13 +969,14 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
       throw new AggregateError(
         requestErrors,
         `Managed terminal session ${this.id} could not confirm every owned process tree stopped. ` +
-        `Its registry record was retained and no replacement is safe.${original}`
+        `Its registry record was retained and no replacement is safe.${original}` +
+        terminationBlockerDetails(this.record)
       );
     }
     return await this.finishConfirmedStop(reason);
   }
 
-  private requestOwnedTargetShutdowns(): unknown[] {
+  private requestOwnedTargetShutdowns(shutdownDelayMs: number | null = this.requestedShutdownDelayMs): unknown[] {
     const errors: unknown[] = [];
     for (const ownedTarget of this.ownership) {
       let terminated = false;
@@ -901,7 +1002,7 @@ class ManagedTerminalSessionImpl implements ManagedTerminalSession {
         errors.push(error);
       }
       try {
-        ownedTarget.controller?.requestClose();
+        ownedTarget.controller?.requestClose(shutdownDelayMs);
       } catch (error) {
         errors.push(error);
       }

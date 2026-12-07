@@ -62,8 +62,8 @@ class LinuxTerminalControllerImpl extends MarkerTerminalProcessController implem
     this.adapterId = adapterId;
   }
 
-  override requestClose(): void {
-    super.requestClose();
+  override requestClose(shutdownDelayMs?: number | null): void {
+    super.requestClose(shutdownDelayMs);
     // If the private trampoline and runner payload both still exist, no target
     // shell has started. Removing them prevents any delayed terminal client
     // from launching later, making a failed marker authoritative.

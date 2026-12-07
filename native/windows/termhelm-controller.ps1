@@ -651,6 +651,50 @@ namespace TerminalWindows
             return IsJobEmpty(job);
         }
 
+        private static long RequestedForceAt(string shutdownRequestFile, long fallbackForceAt)
+        {
+            try
+            {
+                string json = File.ReadAllText(shutdownRequestFile);
+                Match match = Regex.Match(json, "\\\"forceAt\\\"\\s*:\\s*(null|[0-9]+)");
+                if (!match.Success || match.Groups[1].Value == "null")
+                {
+                    return match.Success ? -1L : fallbackForceAt;
+                }
+                long value;
+                return Int64.TryParse(match.Groups[1].Value, out value) && value >= 0
+                    ? value
+                    : fallbackForceAt;
+            }
+            catch
+            {
+                return fallbackForceAt;
+            }
+        }
+
+        private static bool WaitForJobEmptyUntil(
+            IntPtr job,
+            long graceMs,
+            string shutdownRequestFile)
+        {
+            long fallbackForceAt = graceMs < 0
+                ? -1L
+                : DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() + graceMs;
+            for (;;)
+            {
+                if (IsJobEmpty(job))
+                {
+                    return true;
+                }
+                long forceAt = RequestedForceAt(shutdownRequestFile, fallbackForceAt);
+                if (forceAt >= 0 && DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() >= forceAt)
+                {
+                    return false;
+                }
+                Thread.Sleep(50);
+            }
+        }
+
         private static void AttachManagedConsole(uint processId)
         {
             FreeConsole();
@@ -1032,7 +1076,8 @@ namespace TerminalWindows
             string stoppedFile,
             string failedFile,
             string forcedFile,
-            uint graceMs,
+            string shutdownRequestFile,
+            long graceMs,
             uint forceWaitMs,
             uint supervisorPid,
             string shutdownToken,
@@ -1063,6 +1108,7 @@ namespace TerminalWindows
                 stoppedFile = Required(stoppedFile, "stopped-file");
                 failedFile = Required(failedFile, "failed-file");
                 forcedFile = Required(forcedFile, "forced-file");
+                shutdownRequestFile = Required(shutdownRequestFile, "shutdown-request-file");
 
                 if (!File.Exists(commandFile))
                 {
@@ -1245,7 +1291,7 @@ namespace TerminalWindows
                             // Child console already torn down; fall through.
                         }
                     }
-                    if (!WaitForJobEmpty(job, graceMs))
+                    if (!WaitForJobEmptyUntil(job, graceMs, shutdownRequestFile))
                     {
                         WriteStateMarker(
                             forcedFile,
@@ -1458,7 +1504,8 @@ try {
   $stoppedFile = [string] $payload.stoppedFile
   $failedFile = [string] $payload.failedFile
   $forcedFile = [string] $payload.forcedFile
-  $graceMs = [UInt32] $payload.graceMs
+  $shutdownRequestFile = [string] $payload.shutdownRequestFile
+  $graceMs = [Int64] $payload.graceMs
   $forceWaitMs = [UInt32] $payload.forceWaitMs
   $supervisorPid = [UInt32] $payload.supervisorPid
   $shutdownToken = [string] $payload.shutdownToken
@@ -1479,6 +1526,7 @@ try {
     $stoppedFile,
     $failedFile,
     $forcedFile,
+    $shutdownRequestFile,
     $graceMs,
     $forceWaitMs,
     $supervisorPid,

@@ -1,5 +1,8 @@
 import { fileURLToPath } from 'node:url';
 import { posixShellQuote, windowsCmdQuote } from '../../dist/index.js';
+import { demoEnvironment } from './health.mjs';
+
+export { demoEnvironment };
 
 export const demoRoot = fileURLToPath(new URL('.', import.meta.url));
 export const demoLabel = 'termhelm-realistic-managed-demo';
@@ -7,14 +10,6 @@ export const demoLabel = 'termhelm-realistic-managed-demo';
 const daemon = name => fileURLToPath(new URL(`./daemons/${name}.mjs`, import.meta.url));
 const quote = process.platform === 'win32' ? windowsCmdQuote : posixShellQuote;
 const nodeCommand = name => `${quote(process.execPath)} ${quote(daemon(name))}`;
-
-export function demoEnvironment() {
-  return {
-    TERMHELM_DEMO_API_PORT: process.env.TERMHELM_DEMO_API_PORT ?? '43801',
-    TERMHELM_DEMO_WEB_PORT: process.env.TERMHELM_DEMO_WEB_PORT ?? '43802',
-    TERMHELM_DEMO_EVENT_PORT: process.env.TERMHELM_DEMO_EVENT_PORT ?? '43803'
-  };
-}
 
 export function demoTargets() {
   const environment = demoEnvironment();

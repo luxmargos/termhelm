@@ -60,6 +60,11 @@ function validateNonNegativeNumber(value: unknown, context: string): number | un
   return value;
 }
 
+function validateOptionalTimeout(value: unknown, context: string): number | null | undefined {
+  if (value === null) return null;
+  return validateNonNegativeNumber(value, context);
+}
+
 function validateLabelScope(value: unknown, baseDirectory: string): ManagedTerminalLabelScope {
   if (value === undefined) return { type: 'user' };
   if (!isRecord(value) || (value.type !== 'user' && value.type !== 'project')) {
@@ -114,18 +119,20 @@ function validateConfigOptions(value: Record<string, unknown>, baseDirectory: st
     const replaceLabels = validateReplaceLabels(value.replaceLabels, label);
     if (replaceLabels !== undefined) options.replaceLabels = replaceLabels;
 
-    const shutdownDelayMs = validateNonNegativeNumber(value.shutdownDelayMs, 'Managed terminal options.shutdownDelayMs');
+    const shutdownDelayMs = validateOptionalTimeout(value.shutdownDelayMs, 'Managed terminal options.shutdownDelayMs');
     if (shutdownDelayMs !== undefined) options.shutdownDelayMs = shutdownDelayMs;
 
     const closeWaitTimeoutMs = validateNonNegativeNumber(value.closeWaitTimeoutMs, 'Managed terminal options.closeWaitTimeoutMs');
     if (closeWaitTimeoutMs !== undefined) options.closeWaitTimeoutMs = closeWaitTimeoutMs;
 
-    const replaceTimeoutMs = validateNonNegativeNumber(value.replaceTimeoutMs, 'Managed terminal options.replaceTimeoutMs');
+    const replaceTimeoutMs = validateOptionalTimeout(value.replaceTimeoutMs, 'Managed terminal options.replaceTimeoutMs');
     if (replaceTimeoutMs !== undefined) {
       options.replaceTimeoutMs = replaceTimeoutMs;
     } else {
-      const derivedReplaceTimeoutMs = (shutdownDelayMs ?? 2_500) + (closeWaitTimeoutMs ?? 6_000) + 3_000;
-      if (derivedReplaceTimeoutMs > MAX_PORTABLE_TIMEOUT_MS) {
+      const derivedReplaceTimeoutMs = shutdownDelayMs === null
+        ? null
+        : (shutdownDelayMs ?? 5_000) + (closeWaitTimeoutMs ?? 6_000) + 10_000;
+      if (derivedReplaceTimeoutMs !== null && derivedReplaceTimeoutMs > MAX_PORTABLE_TIMEOUT_MS) {
         throw new Error(
           `Managed terminal derived replace timeout must not exceed ${MAX_PORTABLE_TIMEOUT_MS}; ` +
           'set a smaller shutdownDelayMs or closeWaitTimeoutMs, or provide replaceTimeoutMs explicitly.'

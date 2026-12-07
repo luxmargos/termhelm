@@ -42,6 +42,7 @@ export interface PosixSidecarPayload {
   sessionId: string;
   targetId: string;
   targetTokenPath: string;
+  shutdownRequestPath: string;
   detachedFinalizerPayloadPath?: string;
   supervisorTokenPath?: string;
   readyPath: string;
@@ -49,7 +50,7 @@ export interface PosixSidecarPayload {
   stoppedPath: string;
   failedPath: string;
   forcedPath: string;
-  gracefulShutdownMs: number;
+  gracefulShutdownMs: number | null;
   forcedConfirmationMs: number;
   controlEndpoint?: string;
   authenticationToken?: string;
@@ -131,6 +132,7 @@ export function createPosixSidecarLaunch(
     sessionId: control.sessionId,
     targetId: control.id,
     targetTokenPath: control.targetTokenPath,
+    shutdownRequestPath: control.shutdownRequestPath,
     detachedFinalizerPayloadPath,
     readyPath: control.readyPath,
     stoppingPath: control.stoppingPath,
@@ -216,6 +218,10 @@ function validateMilliseconds(value: unknown, name: string): number {
   return Math.ceil(value);
 }
 
+function validateNullableMilliseconds(value: unknown, name: string): number | null {
+  return value === null ? null : validateMilliseconds(value, name);
+}
+
 function validateEnvironment(value: unknown): Record<string, string> | undefined {
   if (value === undefined) return undefined;
   if (!isObject(value)) throw new Error('POSIX controller environment must be an object.');
@@ -261,13 +267,14 @@ export function parsePosixSidecarPayload(encoded: string): PosixSidecarPayload {
   if (!isObject(value) || value.version !== 2) throw new Error('POSIX controller payload version is invalid.');
 
   const targetTokenPath = validatePath(value.targetTokenPath, 'target token path');
+  const shutdownRequestPath = validatePath(value.shutdownRequestPath, 'shutdown request path');
   const readyPath = validatePath(value.readyPath, 'ready marker path');
   const stoppingPath = validatePath(value.stoppingPath, 'stopping marker path');
   const stoppedPath = validatePath(value.stoppedPath, 'stopped marker path');
   const failedPath = validatePath(value.failedPath, 'failed marker path');
   const forcedPath = validatePath(value.forcedPath, 'forced marker path');
   const controlDirectory = realpathSync(dirname(targetTokenPath));
-  for (const path of [readyPath, stoppingPath, stoppedPath, failedPath, forcedPath]) {
+  for (const path of [shutdownRequestPath, readyPath, stoppingPath, stoppedPath, failedPath, forcedPath]) {
     if (realpathSync(dirname(path)) !== controlDirectory) {
       throw new Error('POSIX controller marker paths must share the private target directory.');
     }
@@ -290,13 +297,14 @@ export function parsePosixSidecarPayload(encoded: string): PosixSidecarPayload {
     sessionId: validateUuid(value.sessionId, 'session ID'),
     targetId: validateUuid(value.targetId, 'target ID'),
     targetTokenPath,
+    shutdownRequestPath,
     ...(detachedFinalizerPayloadPath === undefined ? {} : { detachedFinalizerPayloadPath }),
     readyPath,
     stoppingPath,
     stoppedPath,
     failedPath,
     forcedPath,
-    gracefulShutdownMs: validateMilliseconds(value.gracefulShutdownMs, 'graceful shutdown timeout'),
+    gracefulShutdownMs: validateNullableMilliseconds(value.gracefulShutdownMs, 'graceful shutdown timeout'),
     forcedConfirmationMs: validateMilliseconds(value.forcedConfirmationMs, 'forced confirmation timeout'),
     cwd: validatePath(value.cwd, 'working directory'),
     command: validateString(value.command, 'command'),
@@ -324,7 +332,7 @@ function delay(milliseconds: number): Promise<void> {
   return new Promise(resolveDelay => setTimeout(resolveDelay, Math.max(0, milliseconds)));
 }
 
-async function startDetachedPosixFinalizer(payload: PosixSidecarPayload): Promise<void> {
+async function startDetachedPosixFinalizer(payload: PosixSidecarPayload): Promise<number> {
   const finalizerPayloadPath = payload.detachedFinalizerPayloadPath;
   if (finalizerPayloadPath === undefined) {
     throw new Error('POSIX controller detached finalizer payload path is required.');
@@ -361,6 +369,10 @@ async function startDetachedPosixFinalizer(payload: PosixSidecarPayload): Promis
       }
       await delay(POLL_INTERVAL_MS);
     }
+    if (!Number.isSafeInteger(watcher.pid) || watcher.pid === undefined || watcher.pid <= 0) {
+      throw new Error('Detached POSIX finalizer did not publish a valid process ID.');
+    }
+    return watcher.pid;
   } finally {
     rmSync(acknowledgementPath, { force: true });
   }
@@ -438,13 +450,22 @@ export function probePosixGroupAbsence(processGroupId: number): boolean {
   return groupPresence(processGroupId) === 'absent';
 }
 
-async function inspectProcessGroup(processGroupId: number): Promise<number[]> {
+interface PosixProcessSnapshot {
+  pid: number;
+  parentPid: number;
+  processGroupId: number;
+  command: string;
+}
+
+async function inspectProcessTable(): Promise<PosixProcessSnapshot[]> {
+  let inspectorPid: number | undefined;
   const output = await new Promise<string>((resolveOutput, reject) => {
-    const child = spawn('ps', ['-axo', 'pid=,pgid='], {
+    const child = spawn('ps', ['-axo', 'pid=,ppid=,pgid=,comm='], {
       detached: true,
       env: { ...process.env, LC_ALL: 'C' },
       stdio: ['ignore', 'pipe', 'pipe']
     });
+    inspectorPid = child.pid;
     let stdout = '';
     let stderr = '';
     let outputBytes = 0;
@@ -488,19 +509,165 @@ async function inspectProcessGroup(processGroupId: number): Promise<number[]> {
       }
     });
   });
-  const members = new Set<number>();
+  const processes: PosixProcessSnapshot[] = [];
   for (const line of output.split('\n')) {
     if (line.trim().length === 0) continue;
-    const match = /^\s*([0-9]+)\s+([0-9]+)\s*$/.exec(line);
+    const match = /^\s*([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+(.+?)\s*$/.exec(line);
     if (!match) throw new Error('POSIX controller received ambiguous process-group membership data.');
     const pid = Number(match[1]);
-    const pgid = Number(match[2]);
-    if (!Number.isSafeInteger(pid) || pid <= 0 || !Number.isSafeInteger(pgid) || pgid <= 0) {
+    const parentPid = Number(match[2]);
+    const processGroupId = Number(match[3]);
+    if (
+      !Number.isSafeInteger(pid) || pid <= 0 ||
+      !Number.isSafeInteger(parentPid) || parentPid < 0 ||
+      !Number.isSafeInteger(processGroupId) || processGroupId <= 0
+    ) {
       throw new Error('POSIX controller received invalid process-group membership data.');
     }
-    if (pgid === processGroupId) members.add(pid);
+    processes.push({ pid, parentPid, processGroupId, command: match[4]!.slice(0, 512) });
   }
-  return [...members].sort((left, right) => left - right);
+  return processes.filter(process => process.pid !== inspectorPid);
+}
+
+async function inspectProcessGroup(processGroupId: number): Promise<number[]> {
+  return (await inspectProcessTable())
+    .filter(process => process.processGroupId === processGroupId)
+    .map(process => process.pid)
+    .sort((left, right) => left - right);
+}
+
+interface EscapedDescendantSnapshot {
+  version: 1;
+  sessionId: string;
+  targetId: string;
+  processGroupId: number;
+  inspectionFailed: boolean;
+  processes: PosixProcessSnapshot[];
+}
+
+function escapedDescendantsPath(payload: PosixSidecarPayload): string {
+  return `${payload.stoppedPath}.escaped-descendants.json`;
+}
+
+export function terminationBlockedDiagnosticPath(payload: PosixSidecarPayload): string {
+  return `${payload.stoppedPath}.termination-blocked.json`;
+}
+
+function readEscapedDescendants(payload: PosixSidecarPayload): EscapedDescendantSnapshot | null {
+  const path = escapedDescendantsPath(payload);
+  if (!existsSync(path)) return null;
+  try {
+    const value = JSON.parse(readFileSync(path, 'utf8')) as EscapedDescendantSnapshot;
+    if (
+      value.version !== 1 ||
+      value.sessionId !== payload.sessionId ||
+      value.targetId !== payload.targetId ||
+      !Number.isSafeInteger(value.processGroupId) ||
+      value.processGroupId <= 0 ||
+      typeof value.inspectionFailed !== 'boolean' ||
+      !Array.isArray(value.processes) ||
+      !value.processes.every(process =>
+        isObject(process) &&
+        Number.isSafeInteger(process.pid) && process.pid > 0 &&
+        Number.isSafeInteger(process.parentPid) && process.parentPid >= 0 &&
+        Number.isSafeInteger(process.processGroupId) && process.processGroupId > 0 &&
+        typeof process.command === 'string' && process.command.length <= 512
+      )
+    ) throw new Error('invalid escaped-descendant snapshot');
+    return value;
+  } catch {
+    return {
+      version: 1,
+      sessionId: payload.sessionId,
+      targetId: payload.targetId,
+      processGroupId: 0,
+      inspectionFailed: true,
+      processes: []
+    };
+  }
+}
+
+function writeEscapedDescendants(
+  payload: PosixSidecarPayload,
+  processGroupId: number,
+  processes: readonly PosixProcessSnapshot[],
+  inspectionFailed = false
+): void {
+  const existing = readEscapedDescendants(payload);
+  const byPid = new Map<number, PosixProcessSnapshot>();
+  for (const process of existing?.processes ?? []) byPid.set(process.pid, process);
+  for (const process of processes) byPid.set(process.pid, process);
+  const snapshot: EscapedDescendantSnapshot = {
+    version: 1,
+    sessionId: payload.sessionId,
+    targetId: payload.targetId,
+    processGroupId,
+    inspectionFailed: inspectionFailed || existing?.inspectionFailed === true,
+    processes: [...byPid.values()].sort((left, right) => left.pid - right.pid)
+  };
+  writeMarker(escapedDescendantsPath(payload), `${JSON.stringify(snapshot)}\n`);
+}
+
+async function captureEscapedDescendants(
+  payload: PosixSidecarPayload,
+  processGroupId: number,
+  ignoredPids: ReadonlySet<number>
+): Promise<void> {
+  try {
+    const table = await inspectProcessTable();
+    const children = new Map<number, PosixProcessSnapshot[]>();
+    for (const process of table) {
+      const entries = children.get(process.parentPid) ?? [];
+      entries.push(process);
+      children.set(process.parentPid, entries);
+    }
+    const descendants: PosixProcessSnapshot[] = [];
+    const pending = [...(children.get(processGroupId) ?? [])];
+    const seen = new Set<number>();
+    while (pending.length > 0) {
+      const process = pending.pop()!;
+      if (seen.has(process.pid) || ignoredPids.has(process.pid)) continue;
+      seen.add(process.pid);
+      descendants.push(process);
+      pending.push(...(children.get(process.pid) ?? []));
+    }
+    const escaped = descendants.filter(process => process.processGroupId !== processGroupId);
+    if (escaped.length > 0) writeEscapedDescendants(payload, processGroupId, escaped);
+  } catch {
+    writeEscapedDescendants(payload, processGroupId, [], true);
+  }
+}
+
+async function remainingEscapedDescendants(
+  payload: PosixSidecarPayload
+): Promise<{ inspectionFailed: boolean; processes: PosixProcessSnapshot[] }> {
+  const snapshot = readEscapedDescendants(payload);
+  if (snapshot === null) return { inspectionFailed: false, processes: [] };
+  if (snapshot.inspectionFailed) return { inspectionFailed: true, processes: snapshot.processes };
+  try {
+    const livePids = new Set((await inspectProcessTable()).map(process => process.pid));
+    return {
+      inspectionFailed: false,
+      processes: snapshot.processes.filter(process => livePids.has(process.pid))
+    };
+  } catch {
+    return { inspectionFailed: true, processes: snapshot.processes };
+  }
+}
+
+function writeTerminationBlockedDiagnostic(
+  payload: PosixSidecarPayload,
+  detail: { inspectionFailed: boolean; processes: readonly PosixProcessSnapshot[] }
+): void {
+  writeMarker(terminationBlockedDiagnosticPath(payload), `${JSON.stringify({
+    version: 1,
+    sessionId: payload.sessionId,
+    targetId: payload.targetId,
+    state: 'termination-blocked',
+    inspectionFailed: detail.inspectionFailed,
+    processes: detail.processes,
+    updatedAt: new Date().toISOString()
+  })}\n`);
 }
 
 interface OwnedChildResult {
@@ -631,8 +798,10 @@ async function drainOwnedGroup(
   payload: PosixSidecarPayload,
   reportStopping: () => Promise<void>,
   completionOnForcedExit: boolean,
-  naturalCompletion = false
+  naturalCompletion = false,
+  ignoredPids: ReadonlySet<number> = new Set()
 ): Promise<void> {
+  await captureEscapedDescendants(payload, process.pid, ignoredPids);
   if (naturalCompletion) {
     try {
       const members = await inspectProcessGroup(process.pid);
@@ -643,9 +812,23 @@ async function drainOwnedGroup(
   }
   await reportStopping();
   process.kill(0, 'SIGTERM');
-  const deadline = Date.now() + payload.gracefulShutdownMs;
+  const fallbackForceAt = payload.gracefulShutdownMs === null
+    ? null
+    : Date.now() + payload.gracefulShutdownMs;
+  const requestedForceAt = (): number | null => {
+    try {
+      const value = JSON.parse(readFileSync(payload.shutdownRequestPath, 'utf8')) as unknown;
+      if (!isObject(value) || value.version !== 1) return fallbackForceAt;
+      if (value.forceAt === null) return null;
+      return typeof value.forceAt === 'number' && Number.isSafeInteger(value.forceAt) && value.forceAt >= 0
+        ? value.forceAt
+        : fallbackForceAt;
+    } catch {
+      return fallbackForceAt;
+    }
+  };
   let consecutiveSoloSnapshots = 0;
-  while (Date.now() < deadline) {
+  for (;;) {
     try {
       const members = await inspectProcessGroup(process.pid);
       consecutiveSoloSnapshots = members.length === 1 && members[0] === process.pid
@@ -657,8 +840,12 @@ async function drainOwnedGroup(
       // post-exit ESRCH observation is the sole completion authority.
       consecutiveSoloSnapshots = 0;
     }
-    await delay(Math.min(POLL_INTERVAL_MS, Math.max(1, deadline - Date.now())));
+    const forceAt = requestedForceAt();
+    const remaining = forceAt === null ? Number.POSITIVE_INFINITY : Math.max(0, forceAt - Date.now());
+    if (remaining === 0) break;
+    await delay(Math.min(POLL_INTERVAL_MS, remaining));
   }
+  await captureEscapedDescendants(payload, process.pid, ignoredPids);
   writeForced(payload);
   if (completionOnForcedExit) writeRunnerCompletion(payload);
   process.kill(0, 'SIGKILL');
@@ -679,6 +866,7 @@ export async function runPosixRunner(payload: PosixSidecarPayload): Promise<numb
   let shutdownRequested = false;
   let stoppingReported = false;
   let launched = false;
+  let detachedFinalizerPid = 0;
   const requestShutdown = (): void => { shutdownRequested = true; };
   const onSignal = (): void => requestShutdown();
   const onInterrupt = (): void => {
@@ -701,7 +889,8 @@ export async function runPosixRunner(payload: PosixSidecarPayload): Promise<numb
   };
 
   try {
-    await startDetachedPosixFinalizer(payload);
+    detachedFinalizerPid = await startDetachedPosixFinalizer(payload);
+    const ignoredPids = new Set([detachedFinalizerPid]);
     if (payload.controlEndpoint && payload.authenticationToken) {
       watch = await watchManagedSupervisor({
         endpoint: payload.controlEndpoint,
@@ -729,7 +918,7 @@ export async function runPosixRunner(payload: PosixSidecarPayload): Promise<numb
     let groupDrained = false;
     let result = await waitForChildOrShutdown(payload, owned, () => shutdownRequested);
     if (result === null) {
-      await drainOwnedGroup(payload, reportStopping, true);
+      await drainOwnedGroup(payload, reportStopping, true, false, ignoredPids);
       groupDrained = true;
       result = await owned.result;
     }
@@ -741,7 +930,7 @@ export async function runPosixRunner(payload: PosixSidecarPayload): Promise<numb
       await owned.started;
       const fallbackResult = await waitForChildOrShutdown(payload, owned, () => shutdownRequested);
       if (fallbackResult === null) {
-        await drainOwnedGroup(payload, reportStopping, true);
+        await drainOwnedGroup(payload, reportStopping, true, false, ignoredPids);
         groupDrained = true;
         status = childExitStatus(await owned.result);
       } else {
@@ -752,7 +941,7 @@ export async function runPosixRunner(payload: PosixSidecarPayload): Promise<numb
     if (!groupDrained) {
       await drainOwnedGroup(payload, async () => {
         if (shutdownRequested || !ownershipTokensExist(payload)) await reportStopping();
-      }, true, true);
+      }, true, true, ignoredPids);
     }
     await watch?.close().catch(() => undefined);
     writeRunnerCompletion(payload);
@@ -760,7 +949,13 @@ export async function runPosixRunner(payload: PosixSidecarPayload): Promise<numb
   } catch (error) {
     if (launched) {
       try {
-        await drainOwnedGroup(payload, reportStopping, false);
+        await drainOwnedGroup(
+          payload,
+          reportStopping,
+          false,
+          false,
+          detachedFinalizerPid > 0 ? new Set([detachedFinalizerPid]) : new Set()
+        );
       } catch {
         // The wrapper retains the record unless it later proves ESRCH. It never
         // replaces a failed self-signal with numeric-PGID kill authority.
@@ -785,6 +980,13 @@ export async function finalizePosixRunner(
   // `failed` is a terminal acknowledgement, not merely a diagnostic. Never
   // publish it while the original group is present or identity is ambiguous.
   if (!observedAbsent || groupPresence(processGroupId) !== 'absent') return false;
+  const escaped = await remainingEscapedDescendants(payload);
+  if (escaped.inspectionFailed || escaped.processes.length > 0) {
+    writeTerminationBlockedDiagnostic(payload, escaped);
+    return false;
+  }
+  rmSync(terminationBlockedDiagnosticPath(payload), { force: true });
+  rmSync(escapedDescendantsPath(payload), { force: true });
   if (existsSync(payload.stoppedPath)) return true;
   if (existsSync(payload.failedPath)) {
     rmSync(runnerCompletionPath(payload), { force: true });
@@ -820,7 +1022,8 @@ export async function waitAndFinalizePosixRunner(
     if (probePosixGroupAbsence(processGroupId)) {
       // Finalization performs its own immediate absence recheck so a recycled
       // PGID can cause only a safe false failure, never a false acknowledgement.
-      return await finalizePosixRunner(payload, processGroupId, true);
+      const finalized = await finalizePosixRunner(payload, processGroupId, true);
+      if (finalized || existsSync(payload.failedPath)) return finalized;
     }
     const remaining = Math.max(0, deadline - Date.now());
     if (remaining === 0) return false;
@@ -837,7 +1040,8 @@ export async function watchAndFinalizePosixRunner(
   }
   for (;;) {
     if (probePosixGroupAbsence(processGroupId)) {
-      return await finalizePosixRunner(payload, processGroupId, true);
+      const finalized = await finalizePosixRunner(payload, processGroupId, true);
+      if (finalized || existsSync(payload.failedPath)) return finalized;
     }
     await delay(FINALIZER_WATCH_POLL_INTERVAL_MS);
   }

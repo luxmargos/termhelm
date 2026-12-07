@@ -110,6 +110,34 @@ describe('terminal process controller', () => {
     controller.dispose();
     expect(existsSync(control.directory)).toBe(false);
   });
+
+  it('allows a finite close request to shorten an infinite wait without extending an earlier deadline', () => {
+    const control = createTerminalControlPaths({
+      stateDirectory: temporaryDirectory(),
+      gracefulShutdownMs: null
+    });
+    const controller = new MarkerTerminalProcessController(control);
+    const now = vi.spyOn(Date, 'now').mockReturnValue(1_000);
+
+    controller.requestClose();
+    expect(JSON.parse(readFileSync(control.shutdownRequestPath, 'utf8'))).toEqual({
+      version: 1,
+      forceAt: null
+    });
+
+    controller.requestClose(500);
+    expect(JSON.parse(readFileSync(control.shutdownRequestPath, 'utf8'))).toEqual({
+      version: 1,
+      forceAt: 1_500
+    });
+
+    now.mockReturnValue(1_100);
+    controller.requestClose(1_000);
+    expect(JSON.parse(readFileSync(control.shutdownRequestPath, 'utf8'))).toEqual({
+      version: 1,
+      forceAt: 1_500
+    });
+  });
 });
 
 describe('POSIX managed wrapper', () => {

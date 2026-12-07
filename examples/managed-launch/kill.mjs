@@ -5,6 +5,7 @@ import { demoLabel, demoManagedOptions } from './session.mjs';
 const options = demoManagedOptions();
 const result = await killManagedTerminalWindows(demoLabel, {
   labelScope: options.labelScope,
-  timeoutMs: 15_000
+  shutdownDelayMs: options.shutdownDelayMs,
+  timeoutMs: options.replaceTimeoutMs
 });
 console.log(`[demo-kill] ${result.status}${result.status === 'killed' ? ` session=${result.sessionId}` : ''}`);
