@@ -35,6 +35,7 @@
     "demo:nx-style": "pnpm run build && node examples/managed-launch/nx-style-demo.mjs",
     "demo:nx:parallel": "pnpm run build && node examples/managed-launch/nx-parallel-continuous-demo.mjs",
     "demo:nx:parallel:managed": "pnpm run build && node examples/managed-launch/nx-parallel-continuous-managed-demo.mjs",
+    "demo:nx:parallel:non-termhelm":"cd examples/nx-sandbox && pnpm exec nx run-many -t dev -p nx-project1 nx-project2 nx-project3 --parallel=3 --nxBail",
     "test:linux:container:build": "docker build -t termhelm-linux-acceptance -f docker/linux/Dockerfile .",
     "test:linux:container": "pnpm run test:linux:container:build && docker run --rm termhelm-linux-acceptance",
     "print:help": "pnpm run build && node dist/cli.js --help",

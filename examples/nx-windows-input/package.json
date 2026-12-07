@@ -1,0 +1,10 @@
+{
+  "name": "termhelm-nx-windows-input",
+  "private": true,
+  "version": "0.0.0",
+  "packageManager": "pnpm@11.15.1",
+  "scripts": {
+    "dev:host-apps:run": "node --env-file-if-exists=.env --run dev:host-apps:run-nx",
+    "dev:host-apps:run-nx": "nx run-many -t dev -p nx-input-1 nx-input-2 nx-input-3 nx-input-4 --parallel=4 --nxBail"
+  }
+}

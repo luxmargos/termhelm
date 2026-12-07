@@ -1,0 +1,12 @@
+{
+  "name": "nx-input-4",
+  "targets": {
+    "dev": {
+      "executor": "nx:run-commands",
+      "options": {
+        "command": "node tools/dev.mjs nx-input-4",
+        "cwd": "{workspaceRoot}"
+      }
+    }
+  }
+}
